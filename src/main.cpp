@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <string>
 #include <vector>
 #include <driver/gpio.h>
 
@@ -71,6 +72,16 @@ constexpr const char *IOT_TYPE_MOBILE_MACHINE = "Mobile Machine";
 constexpr const char *IOT_TYPE_STATIONARY_MACHINE = "Stationary Machine";
 constexpr const char *IOT_TYPE_WHEEL = "Distance Wheel";
 
+// BLE manufacturer payload (scan response) for app Scan discovery.
+// Layout after 16-bit company ID: 'G','F', unpaired(0/1), typeCode
+#define BLE_MFG_COMPANY_LO 0xFF
+#define BLE_MFG_COMPANY_HI 0xFF
+#define BLE_IOT_TYPE_UNKNOWN 0
+#define BLE_IOT_TYPE_WHEEL 1
+#define BLE_IOT_TYPE_VEHICLE 2
+#define BLE_IOT_TYPE_MOBILE_MACHINE 3
+#define BLE_IOT_TYPE_STATIONARY_MACHINE 4
+
 // Flash Settings
 constexpr const char *FLASH_SET_TICKS_PER_M = "ticksPerM";
 constexpr const char *FLASH_SET_IOT_NAME = "iotName";
@@ -85,11 +96,22 @@ constexpr const char *FLASH_MQTT_PASSWORD = "mqttPw";
 
 char settingsIotType[32] = {0};
 char settingsIotName[32] = {0};
-char settingsUserDocId[29] = {0};
-char settingsMonDocId[29] = {0};
+char settingsUserDocId[48] = {0};
+char settingsMonDocId[48] = {0};
+
+static uint8_t bleIotTypeCode() {
+  const char *t = settingsIotType[0] ? settingsIotType : IOT_TYPE_WHEEL;
+  if (strcmp(t, IOT_TYPE_WHEEL) == 0) return BLE_IOT_TYPE_WHEEL;
+  if (strcmp(t, IOT_TYPE_VEHICLE) == 0) return BLE_IOT_TYPE_VEHICLE;
+  if (strcmp(t, IOT_TYPE_MOBILE_MACHINE) == 0) return BLE_IOT_TYPE_MOBILE_MACHINE;
+  if (strcmp(t, IOT_TYPE_STATIONARY_MACHINE) == 0)
+    return BLE_IOT_TYPE_STATIONARY_MACHINE;
+  return BLE_IOT_TYPE_UNKNOWN;
+}
+
 // Saved at pair-start; restored if pair is cancelled / times out
-static char pairBackupUserDocId[29] = {0};
-static char pairBackupMonDocId[29] = {0};
+static char pairBackupUserDocId[48] = {0};
+static char pairBackupMonDocId[48] = {0};
 static bool pairHadPriorLink = false;
 float settingsTicksPerMeter = 20.0f;
 
@@ -155,6 +177,12 @@ const String CMD_BT_CAL_ERR = "CAL_ERR>";
 const String CMD_BT_SET_TPM = "set:tpm>";
 const String CMD_BT_SET_OK = "SET_OK>";
 const String CMD_BT_SET_ERR = "SET_ERR>";
+// App Scan pair complete (no MQTT required):
+//   write pair:ok><monDocId>><userDocId>><iotType>
+//   → notify PAIR_OK
+const String CMD_BT_PAIR_OK_CMD = "pair:ok>";
+const String CMD_BT_PAIR_OK_ACK = "PAIR_OK";
+const String CMD_BT_PAIR_ERR = "PAIR_ERR>";
 volatile bool btTagListenActive = false;
 unsigned long btTagListenDeadlineMs = 0;
 #define BT_TAG_LISTEN_TIMEOUT_MS 60000UL
@@ -286,14 +314,19 @@ using MqttJsonDoc =
 
 // IO
 #define BATTERY_VIN 36        // Battery Analog Voltage
+#define CHARGE_CURRENT_IN 39  // Battery Charge Current
+#define CHARGER_DETECT 32          // Battery Charger ON
 #define TAG_READER 13         // Tag Reader
-#define TAG_LED 33            // Tag Reader LED
-#define BUZZER 32             // Buzzer
-#define SENSOR_WHEEL_1 25     // Wheel distance sensor1
-#define SENSOR_WHEEL_2 26     // Wheel distance sensor2
+//#define LED_TAG 33            // Tag Reader LED
+#define BUZZER 26             // Buzzer
+#define SENSOR_WHEEL_1 34     // Wheel distance sensor1
+#define SENSOR_WHEEL_2 35     // Wheel distance sensor2
 #define LED_BLUETOOTH 27      // Blue
 #define LED_WIFI_CONNECTED 14 // Red
 #define LED_MQTT_CONNECTED 12 // Green
+#define LED_CHARGE_BUSY 33    // Red
+#define LED_CHARGE_FULL 25    // Green
+
 
 #define SDA_PIN 21
 #define SCL_PIN 22
@@ -361,6 +394,20 @@ static bool noTagsWarnBeeped = false;
 static bool hasOperatorTags() { return userCount > 0; }
 // Paired once base assigned a monitor doc id (saved in settings flash)
 static bool isUnitPaired() { return settingsMonDocId[0] != '\0'; }
+
+// Unpair may arrive over MQTT (in range) or later over BLE SHOESH
+// (base unpaired us while we were out of WiFi).
+volatile bool pendingApplyUnpair = false;
+volatile bool pendingApplyPairOk = false;
+volatile bool pendingLcdReinit = false;
+volatile bool pendingPairOkLcd = false;
+volatile bool pendingUnpairLcd = false;
+static char pendingPairMonDocId[48] = {0};
+static char pendingPairUserDocId[48] = {0};
+static char pendingPairIotType[32] = {0};
+static void requestUnpairFromBase(const char *reason);
+static void applyPendingUnpair();
+static void applyPendingPairOk();
 
 // LCD
 LiquidCrystal_I2C lcd_i2c(0x27, 16,
@@ -494,10 +541,13 @@ bool newNumKeyPressed = false;
 unsigned long lastKeyHeldMs = 0;
 volatile bool pendingDistanceReset = false;
 bool startPairing = false;
+bool manualPairMode = false;
+// PAIR_TIMEOUT only for STOP×5 manual pair — not UNPAIR / auto Pairing…
+bool pairTimeoutArmed = false;
 bool startFactoryReset = false;
 bool btConnected = false;
 // bool isWifiConnected = false;
-bool isPairing = false;
+volatile bool isPairing = false;
 bool clearWifiCredsOnPairFail = false; // wipe WiFi only on first-pair cancel/timeout
 bool btWifiOkNotified = false;
 unsigned long lastPairingNotifyMs = 0;
@@ -538,12 +588,6 @@ volatile bool lcdBacklightIsOn = true;
 volatile bool pendingLcdBacklightOn = false;
 
 // Battery
-#define BAT_MAX_COUNT 3650
-#define BAT_MIN_COUNT 3300
-#define BAT_LOW_ALARM 15 // percent — soft alert (beep + LCD), keep working
-#define BAT_LOW_ALARM_INTERVAL_MS 30000UL  // Battery low Alert Interval
-#define BAT_LOW_ALARM_REPEAT 10  // Battery low Alert Repeat Alert
-
 int batteryLowAlarmRepeatCount = 0;
 int batteryLevel = 0; // Percentage
 bool batteryLow = false;
@@ -557,7 +601,48 @@ char lcdLine1BeforeAlarm[17] = {0};
 char lcdLine2BeforeAlarm[17] = {0};
 bool lcdShowMeasureCntBeforeAlarm = false;
 unsigned long batteryAlarmDeadlineMs = 0;
-unsigned long batteryAlarmNextBeepMs = 0;      // periodic beep while still low
+unsigned long batteryAlarmNextBeepMs = 0;    
+int batteryAdcDisplay = 0; // Raw VIN when unplugged; synthetic ADC when charging
+static bool chargerPluggedPrev = false;
+static bool batteryPercentHoldAfterCharge = false;
+static int batteryPercentHoldValue = 0;
+static bool batteryChargeFull = false;
+static int chargeFullLowCurrentSamples = 0;
+static int batteryPctUnpluggedSnapshot = 0; // last V% on each unplugged sample
+static bool batteryPctUnpluggedSnapshotValid = false; // true after ≥1 unplugged sample since boot
+static int chargeSessionBasePct = 0;        // V% when charger was plugged in
+static int chargeSessionStartIchgAdc = 0; // Ichg ADC at start of that session
+static bool chargeSessionIchgCaptured = false;
+static bool chargeSessionBaseFromUnplugSnapshot = false;
+static long vinAdcFilteredScaled = 0; // EMA of VIN ADC << BATTERY_VIN_FILTER_SHIFT
+static bool vinAdcFilterSeeded = false;
+static unsigned long batteryUnplugMs = 0;
+static bool batteryVinRecoverAllowed = true; // boot-only: cleared once charged since boot
+volatile int chargeCalVinAdc = 0;
+volatile int chargeCalIchgAdc = 0;
+volatile bool pendingChargeCalLcdRefresh = false;
+
+const bool BATTERY_UNPLUGGED_ONLY_DECREASE = true; // Dont allow Battery % to decrease when unplugged from charger
+#define BAT_MAX_COUNT 3550 // 5370 = 4Vbat
+#define BAT_MIN_COUNT 2400 // 2679 = 3Vbat
+#define BAT_LOW_ALARM 15 // percent — soft alert (beep + LCD), keep working
+#define BAT_LOW_ALARM_INTERVAL_MS 30000UL  // Battery low Alert Interval
+#define BAT_LOW_ALARM_REPEAT 10  // Battery low Alert Repeat Alert
+#define CHARGER_DETECT_PLUGGED LOW
+#define CHARGE_CURRENT_ADC_BULK 1100    // ADC at bulk CC — calibrate to your hardware
+#define CHARGE_FULL_CURRENT_ADC_MAX 190 // ~0 mA Ichg — high end of SOC map (→ 100%)
+#define CHARGE_DISPLAY_100_ADC_MAX 260  // LCD shows 100% when Ichg ≤ this while charging
+#define CHARGE_FULL_LOW_CURRENT_SAMPLES 40 // full LED only after V%==100 for this long (~10 s)
+#define CHARGE_ICHG_COLLAPSE_ADC 250 // Ichg drop per sample this big = charger cut, not taper
+#define CHARGE_PCT_STEP_MS 10000UL   // V% may rise at most 1% per this while charging
+#define BATTERY_VIN_MATCH_PCT 5         // then hand off display % to VIN
+#define BATTERY_VIN_SAMPLE_COUNT 32     // per poll; VIN window is only ~250 counts wide
+#define BATTERY_VIN_FILTER_SHIFT 5      // EMA weight 1/32 per 250 ms poll ≈ 8 s smoothing
+#define BATTERY_VIN_RECOVER_PCT 8       // allow % to rise if filtered VIN recovers this much
+#define BATTERY_UNPLUG_SETTLE_MS 5000UL // ignore VIN right after unplug (load-step dip)
+#define ADC_SAMPLE_COUNT 8
+#define BATTERY_CHARGER_POLL_MS 250UL
+#define BATTERY_CHARGE_CALIB_POLL_MS 500UL
 
 
 // Debug
@@ -569,7 +654,9 @@ const bool PRINT_WIFI_DEBUG = true;
 const bool PRINT_BT_DEBUG = true;
 const bool PRINT_DEBOUNCE_DEBUG = false; // true floods Serial and misses wheel edges
 const bool SIMULATE_WHEEL_DISTANCE = false; // debug: fake ticks while measuring
+
 const bool SHOW_ADC_COUNT = false; // debug: fake ticks while measuring
+const bool SHOW_CHARGER_CALIBRATION = false; // true: LCD line2 VIN/Ichg ADC + V% (set here, reflash)
 
 bool simulateWheelDistance = false;       // runtime — armed each measure start
 bool skipResetPin = false; // true = debug only; production must ask for PIN
@@ -592,7 +679,8 @@ void DebounceWheelSensor1();
 void DebounceWheelSensor2();
 void bt_StopServer();
 void bt_StartServer();
-void bt_StartAdvertising();
+void bt_StartAdvertising(bool forceRestart = false);
+void bt_StopAdvertising();
 void bt_NotifyStatus(const String &status);
 void btOpsReset(bool removeTemp);
 void btOpsAbort(const char *reason);
@@ -659,10 +747,380 @@ void deleteIotDataFile();
 void deleteSessionNrFile();
 void resetIotData();
 void readIotDataFile();
+void saveSettingsToFlash();
+void readSettingsFromFlash();
 
 //------------------------------------------------------------------------------------------------
 // Code
 //------------------------------------------------------------------------------------------------
+
+static void chargerPlugBeepOnce() {
+  buzzerOnNrOfBeeps = 1;
+  buzzerOnTime = 200;
+  buzzerOffTime = 0;
+}
+
+static int readAdcAverage(uint8_t pin, int samples = ADC_SAMPLE_COUNT) {
+  long sum = 0;
+  for (int i = 0; i < samples; i++) {
+    sum += analogRead(pin);
+    delayMicroseconds(200);
+  }
+  return (int)(sum / samples);
+}
+
+static bool isChargerPlugged() {
+  return digitalRead(CHARGER_DETECT) == CHARGER_DETECT_PLUGGED;
+}
+
+static void suppressBatteryLowBuzzerWhileCharging() {
+  if (!isChargerPlugged()) {
+    return;
+  }
+  pendingBatteryAlarm = false;
+  batteryAlarmNextBeepMs = 0;
+}
+
+static int batteryPercentFromChargeCurrentAdc(int iAdc) {
+  if (iAdc <= CHARGE_FULL_CURRENT_ADC_MAX) {
+    return 100;
+  }
+  if (iAdc >= CHARGE_CURRENT_ADC_BULK) {
+    return 0;
+  }
+  return map(iAdc, CHARGE_CURRENT_ADC_BULK, CHARGE_FULL_CURRENT_ADC_MAX, 0, 100);
+}
+
+static int batteryPercentFromVinAdc(int vinAdc) {
+  int pct = map(vinAdc, BAT_MIN_COUNT, BAT_MAX_COUNT, 0, 100);
+  if (pct > 100) {
+    pct = 100;
+  }
+  if (pct < 0) {
+    pct = 0;
+  }
+  return pct;
+}
+
+// While charging: grow from chargeSessionBasePct as Ichg drops toward CHARGE_DISPLAY_100_ADC_MAX.
+static int batteryPercentWhileCharging(int iAdc) {
+  if (iAdc <= CHARGE_DISPLAY_100_ADC_MAX) {
+    return 100;
+  }
+  if (!chargeSessionIchgCaptured) {
+    return chargeSessionBasePct;
+  }
+
+  const int basePct = chargeSessionBasePct;
+  if (basePct >= 100) {
+    return 100;
+  }
+
+  const int remainPct = 100 - basePct;
+  const int ichgSpan = chargeSessionStartIchgAdc - CHARGE_DISPLAY_100_ADC_MAX;
+  if (ichgSpan <= 0) {
+    return 100;
+  }
+
+  const int ichgDrop = chargeSessionStartIchgAdc - iAdc;
+  if (ichgDrop <= 0) {
+    // CC phase: Ichg not falling yet — stay at pre-plug %
+    return basePct;
+  }
+
+  int gained = (ichgDrop * remainPct) / ichgSpan;
+  if (gained > remainPct) {
+    gained = remainPct;
+  }
+  int pct = basePct + gained;
+  if (pct > 100) {
+    pct = 100;
+  }
+  return pct;
+}
+
+static void rememberUnpluggedBatteryPercent() {
+  batteryPctUnpluggedSnapshot = batteryLevel;
+  batteryPctUnpluggedSnapshotValid = true;
+}
+
+static void beginChargeSession() {
+  chargeSessionStartIchgAdc = 0;
+  chargeSessionIchgCaptured = false;
+  chargeSessionBaseFromUnplugSnapshot = batteryPctUnpluggedSnapshotValid;
+
+  if (chargeSessionBaseFromUnplugSnapshot) {
+    chargeSessionBasePct = batteryPctUnpluggedSnapshot;
+    if (chargeSessionBasePct < 0) {
+      chargeSessionBasePct = 0;
+    }
+    if (chargeSessionBasePct > 100) {
+      chargeSessionBasePct = 100;
+    }
+    PrintDebug(String("Charge session base V%=") + chargeSessionBasePct +
+                   " (last unplugged sample)",
+               PRINT_GENERAL_DEBUG);
+  } else {
+    // Power-up on charger: base V% comes from first Ichg reading (see captureChargeSessionIchgIfNeeded)
+    chargeSessionBasePct = 0;
+    PrintDebug("Charge session — no unplugged V% since boot; will seed base from Ichg",
+               PRINT_GENERAL_DEBUG);
+  }
+}
+
+static void captureChargeSessionIchgIfNeeded(int iAdc) {
+  if (!chargeSessionIchgCaptured) {
+    chargeSessionStartIchgAdc = iAdc;
+    chargeSessionIchgCaptured = true;
+
+    if (!chargeSessionBaseFromUnplugSnapshot) {
+      chargeSessionBasePct = batteryPercentFromChargeCurrentAdc(iAdc);
+      if (chargeSessionBasePct > 100) {
+        chargeSessionBasePct = 100;
+      }
+      if (chargeSessionBasePct < 0) {
+        chargeSessionBasePct = 0;
+      }
+      PrintDebug(String("Cold boot on charger — base V%=") + chargeSessionBasePct +
+                     " from Ichg_ADC=" + iAdc +
+                     " (run unplugged once for accurate start)",
+                 PRINT_GENERAL_DEBUG);
+    }
+
+    const int remainPct = 100 - chargeSessionBasePct;
+    const int ichgSpan = chargeSessionStartIchgAdc - CHARGE_DISPLAY_100_ADC_MAX;
+    if (remainPct > 0 && ichgSpan > 0) {
+      PrintDebug(String("Charge Ichg start=") + chargeSessionStartIchgAdc +
+                     " span to full ADC=" + ichgSpan + " (~" +
+                     (ichgSpan / remainPct) + " ADC per 1%)",
+                 PRINT_GENERAL_DEBUG);
+    }
+  }
+}
+
+// Cal UI: VIN % unplugged; Ichg % while charging (VIN reads charger voltage, not SOC)
+static int batteryPercentForCalUi() {
+  if (isChargerPlugged()) {
+    return batteryPercentWhileCharging((int)chargeCalIchgAdc);
+  }
+  return batteryPercentFromVinAdc((int)chargeCalVinAdc);
+}
+
+static void applyBatteryLevelFromDisplayAdc() {
+  int pct = map(batteryAdcDisplay, BAT_MIN_COUNT, BAT_MAX_COUNT, 0, 100);
+  if (pct > 100) {
+    pct = 100;
+  }
+  if (pct < 0) {
+    pct = 0;
+  }
+  batteryLevel = pct;
+  batteryLow = (batteryAdcDisplay < BAT_MIN_COUNT);
+}
+
+static void syncBatteryAdcDisplayFromLevel() {
+  batteryAdcDisplay =
+      map(batteryLevel, 0, 100, BAT_MIN_COUNT, BAT_MAX_COUNT);
+}
+
+// Green FULL LED only while LCD V% is 100% (no separate Ichg/taper threshold).
+static void updateBatteryChargeFullState(int displayPct) {
+  if (displayPct < 100) {
+    batteryChargeFull = false;
+    chargeFullLowCurrentSamples = 0;
+    return;
+  }
+  chargeFullLowCurrentSamples++;
+  if (chargeFullLowCurrentSamples < CHARGE_FULL_LOW_CURRENT_SAMPLES) {
+    return;
+  }
+  if (!batteryChargeFull) {
+    PrintDebug("Battery charge full (LCD V%==100)", PRINT_GENERAL_DEBUG);
+    newBatReadingAvailable = true;
+  }
+  batteryChargeFull = true;
+}
+
+static void sampleBatteryAndCharger() {
+  const bool plugged = isChargerPlugged();
+  if (plugged) {
+    suppressBatteryLowBuzzerWhileCharging();
+  }
+
+  // Calibration: always live V% from VIN (no Ichg SOC, hold, or monotonic rules)
+  if (SHOW_CHARGER_CALIBRATION) {
+    if (!plugged) {
+      chargerPluggedPrev = false;
+      chargeSessionIchgCaptured = false;
+      batteryPercentHoldAfterCharge = false;
+      batteryChargeFull = false;
+      chargeFullLowCurrentSamples = 0;
+    } else if (!chargerPluggedPrev) {
+      chargerPluggedPrev = true;
+      batteryChargeFull = false;
+      chargeFullLowCurrentSamples = 0;
+      beginChargeSession();
+      chargerPlugBeepOnce();
+    }
+    const int vinAdc = readAdcAverage(BATTERY_VIN);
+    const int ichgAdc = readAdcAverage(CHARGE_CURRENT_IN, 4);
+    chargeCalVinAdc = vinAdc;
+    chargeCalIchgAdc = ichgAdc;
+    batteryAdcDisplay = vinAdc;
+    if (plugged) {
+      captureChargeSessionIchgIfNeeded(ichgAdc);
+      batteryLevel = batteryPercentWhileCharging(ichgAdc);
+      syncBatteryAdcDisplayFromLevel();
+      batteryLow = false;
+      updateBatteryChargeFullState(batteryLevel);
+    } else {
+      batteryLevel = batteryPercentFromVinAdc(vinAdc);
+      batteryLow = (vinAdc < BAT_MIN_COUNT);
+      rememberUnpluggedBatteryPercent();
+    }
+    pendingChargeCalLcdRefresh = true;
+    return;
+  }
+
+  if (!plugged) {
+    if (chargerPluggedPrev) {
+      batteryPercentHoldValue = batteryLevel;
+      batteryPercentHoldAfterCharge = true;
+      batteryUnplugMs = millis();
+      batteryVinRecoverAllowed = false;
+      PrintDebug(String("Unplug — hold V% ") + batteryPercentHoldValue +
+                     " until VIN agrees",
+                 PRINT_GENERAL_DEBUG);
+    }
+    chargerPluggedPrev = false;
+    chargeSessionIchgCaptured = false;
+    batteryChargeFull = false;
+    chargeFullLowCurrentSamples = 0;
+
+    if (batteryPercentHoldAfterCharge &&
+        (millis() - batteryUnplugMs) < BATTERY_UNPLUG_SETTLE_MS) {
+      batteryLevel = batteryPercentHoldValue;
+      syncBatteryAdcDisplayFromLevel();
+      batteryLow = false;
+      rememberUnpluggedBatteryPercent();
+      return;
+    }
+
+    const int vinAdcRaw = readAdcAverage(BATTERY_VIN, BATTERY_VIN_SAMPLE_COUNT);
+    if (!vinAdcFilterSeeded) {
+      vinAdcFilteredScaled = (long)vinAdcRaw << BATTERY_VIN_FILTER_SHIFT;
+      vinAdcFilterSeeded = true;
+    } else {
+      vinAdcFilteredScaled +=
+          vinAdcRaw - (vinAdcFilteredScaled >> BATTERY_VIN_FILTER_SHIFT);
+    }
+    const int vinAdc = (int)(vinAdcFilteredScaled >> BATTERY_VIN_FILTER_SHIFT);
+    const int pctVin = batteryPercentFromVinAdc(vinAdc);
+
+    if (batteryPercentHoldAfterCharge) {
+      if (abs(pctVin - batteryPercentHoldValue) <= BATTERY_VIN_MATCH_PCT) {
+        batteryPercentHoldAfterCharge = false;
+        batteryLevel = batteryPercentHoldValue;
+        if (pctVin < batteryLevel) {
+          batteryLevel = pctVin;
+        }
+        syncBatteryAdcDisplayFromLevel();
+        batteryLow = (vinAdc < BAT_MIN_COUNT);
+        PrintDebug(String("VIN V% matches — now using VIN (") + batteryLevel +
+                       "%)",
+                   PRINT_GENERAL_DEBUG);
+      } else {
+        batteryLevel = batteryPercentHoldValue;
+        syncBatteryAdcDisplayFromLevel();
+        batteryLow = (vinAdc < BAT_MIN_COUNT);
+      }
+    } else {
+      if (!BATTERY_UNPLUGGED_ONLY_DECREASE || batteryLevel <= 0) {
+        batteryLevel = pctVin;
+      } else if (pctVin < batteryLevel ||
+                 (batteryVinRecoverAllowed &&
+                  pctVin >= batteryLevel + BATTERY_VIN_RECOVER_PCT)) {
+        // Rise only on a clear recovery (e.g. first boot sample under WiFi/BLE load)
+        batteryLevel = pctVin;
+      }
+      batteryAdcDisplay = vinAdc;
+      batteryLow = (vinAdc < BAT_MIN_COUNT);
+    }
+    rememberUnpluggedBatteryPercent();
+    return;
+  }
+
+  batteryPercentHoldAfterCharge = false;
+  vinAdcFilterSeeded = false;
+
+  if (!chargerPluggedPrev) {
+    chargerPluggedPrev = true;
+    batteryChargeFull = false;
+    chargeFullLowCurrentSamples = 0;
+    beginChargeSession();
+    chargerPlugBeepOnce();
+    PrintDebug("Charger on — SOC from unplug V% + Ichg taper", PRINT_GENERAL_DEBUG);
+  }
+
+  static int prevIchgAdc = -1;
+  static bool chargerCutFrozen = false;
+  static unsigned long lastPctStepMs = 0;
+
+  const int iAdc = readAdcAverage(CHARGE_CURRENT_IN, 4);
+  if (!chargeSessionIchgCaptured) {
+    captureChargeSessionIchgIfNeeded(iAdc);
+    prevIchgAdc = -1;
+    chargerCutFrozen = false;
+    lastPctStepMs = millis();
+    batteryLevel = chargeSessionBasePct;
+  }
+
+  // Charger switched off while detect pin still reads plugged: Ichg collapses
+  // in one sample — freeze V% instead of reading that as "full"
+  if (prevIchgAdc >= 0 && (prevIchgAdc - iAdc) >= CHARGE_ICHG_COLLAPSE_ADC) {
+    if (!chargerCutFrozen) {
+      PrintDebug(String("Ichg collapse ") + prevIchgAdc + "->" + iAdc +
+                     " — charger cut, holding V%",
+                 PRINT_GENERAL_DEBUG);
+    }
+    chargerCutFrozen = true;
+  } else if (chargerCutFrozen && iAdc > CHARGE_DISPLAY_100_ADC_MAX) {
+    chargerCutFrozen = false;
+  }
+  prevIchgAdc = iAdc;
+  batteryLow = false;
+  if (chargerCutFrozen) {
+    return;
+  }
+
+  int target = batteryPercentWhileCharging(iAdc);
+  int pct = batteryLevel;
+  const unsigned long now = millis();
+  if (target > pct && (now - lastPctStepMs) >= CHARGE_PCT_STEP_MS) {
+    pct++;
+    lastPctStepMs = now;
+  }
+  batteryLevel = pct;
+  syncBatteryAdcDisplayFromLevel();
+  updateBatteryChargeFullState(batteryLevel);
+}
+
+static void printChargeCalibrationDebug() {
+  if (!SHOW_CHARGER_CALIBRATION) {
+    return;
+  }
+  static unsigned long lastPrintMs = 0;
+  const unsigned long now = millis();
+  if (lastPrintMs != 0 && (now - lastPrintMs) < 10000UL) {
+    return;
+  }
+  lastPrintMs = now;
+  const int pctUi = batteryPercentForCalUi();
+  PrintDebug(String("charge cal VIN_ADC=") + chargeCalVinAdc + " Ichg_ADC=" +
+                 chargeCalIchgAdc + " V%=" + pctUi +
+                 (isChargerPlugged() ? " charger=on" : ""),
+             SHOW_CHARGER_CALIBRATION);
+}
 
 // Time and Date
 void setTime() {
@@ -748,6 +1206,7 @@ void GeneralTask(void *parameter) {
   int tagReadDelay = 0;
   int tagLedDelay = 0;
   int batReadDelay = 0;
+  int batChargerPollDelay = 0;
 
   bool ledTagState = LOW;
   bool ledState = LOW;
@@ -888,6 +1347,31 @@ void GeneralTask(void *parameter) {
       }
     }
 
+    // Charge LEDs — busy flashes while charging; full solid when topped up
+    {
+      static int chargeLedDelay = 0;
+      static bool chargeBusyLedOn = false;
+      const bool plugged = isChargerPlugged();
+      if (!plugged) {
+        digitalWrite(LED_CHARGE_BUSY, LOW);
+        digitalWrite(LED_CHARGE_FULL, LOW);
+        chargeLedDelay = 0;
+        chargeBusyLedOn = false;
+      } else if (batteryChargeFull) {
+        digitalWrite(LED_CHARGE_BUSY, LOW);
+        digitalWrite(LED_CHARGE_FULL, HIGH);
+        chargeLedDelay = 0;
+        chargeBusyLedOn = false;
+      } else {
+        digitalWrite(LED_CHARGE_FULL, LOW);
+        if (chargeLedDelay++ >= 125) {
+          chargeLedDelay = 0;
+          chargeBusyLedOn = !chargeBusyLedOn;
+        }
+        digitalWrite(LED_CHARGE_BUSY, chargeBusyLedOn ? HIGH : LOW);
+      }
+    }
+
     // Keypad
     if (getKeypad(key, sizeof(key))) {
 
@@ -918,9 +1402,10 @@ void GeneralTask(void *parameter) {
       else if (strcmp(key, KEY_BACK) == 0) {
         backKeyPressed = true;
 
-        // Factory reset: BACK x 5 on home only (within 5s between presses)
-        if ((mainCasePtr == CASE_HOME || mainCasePtr == 3) &&
-            !isSessionOpen && !isRunningLive && !isPairing) {
+        // Factory reset: BACK x 5 on home or while Pairing… (within 5s)
+        // Pair UI lives in case 10→11; use isPairing so BACK×5 works there.
+        if ((mainCasePtr == CASE_HOME || mainCasePtr == 3 || isPairing) &&
+            !isSessionOpen && !isRunningLive) {
           unsigned long now = millis();
           if (factoryResetPressCount > 0 &&
               (now - factoryResetLastPressMs) > SECRET_PRESS_WINDOW_MS) {
@@ -933,6 +1418,9 @@ void GeneralTask(void *parameter) {
             factoryResetPressCount = 0;
             PrintDebug("Factory Reset MODE", PRINT_GENERAL_DEBUG);
             startFactoryReset = true;
+            backKeyPressed = false;
+          } else if (isPairing) {
+            // Pair mode: BACK counts toward factory reset; do not cancel pair
             backKeyPressed = false;
           }
         }
@@ -982,6 +1470,8 @@ void GeneralTask(void *parameter) {
             pairModePressCount = 0;
             PrintDebug("Pairing MODE", PRINT_GENERAL_DEBUG);
             startPairing = true;
+            manualPairMode = true;
+            pairTimeoutArmed = true; // STOP×5 only — enable PAIR_TIMEOUT
             stopKeyPressed = false;
           }
         }
@@ -1043,6 +1533,9 @@ void GeneralTask(void *parameter) {
       pendingBtOpsOkNotify = false;
       bt_NotifyStatus(CMD_BT_OPS_OK + String(userCount));
     }
+
+    applyPendingUnpair();
+    applyPendingPairOk();
     if (btTagListenActive && btTagListenDeadlineMs != 0 &&
         (long)(millis() - btTagListenDeadlineMs) >= 0) {
       btTagListenActive = false;
@@ -1062,47 +1555,43 @@ void GeneralTask(void *parameter) {
     }
 
     // Tag LED Blink
-    if (!batteryLow && !batteryPowerSaveActive) {
-      if (tagLedDelay == 0) {
-        if (ledTagState) {
-          // Off time
-          tagLedDelay = 2000;
-          ledTagState = LOW;
-          digitalWrite(TAG_LED, LOW);
-        } else {
-          // On time
-          tagLedDelay = 50;
-          ledTagState = HIGH;
-          digitalWrite(TAG_LED, HIGH);
-        }
-      } else {
-        tagLedDelay--;
-      }
-    } else if (ledTagState) {
-      ledTagState = LOW;
-      digitalWrite(TAG_LED, LOW);
-    }
+    // if (!batteryLow && !batteryPowerSaveActive) {
+    //   if (tagLedDelay == 0) {
+    //     if (ledTagState) {
+    //       // Off time
+    //       tagLedDelay = 2000;
+    //       ledTagState = LOW;
+    //       digitalWrite(LED_TAG, LOW);
+    //     } else {
+    //       // On time
+    //       tagLedDelay = 50;
+    //       ledTagState = HIGH;
+    //       digitalWrite(LED_TAG, HIGH);
+    //     }
+    //   } else {
+    //     tagLedDelay--;
+    //   }
+    // } else if (ledTagState) {
+    //   ledTagState = LOW;
+    //   digitalWrite(LED_TAG, LOW);
+    // }
    
-    // Read Battery Voltage
+    const unsigned long batPollMs = SHOW_CHARGER_CALIBRATION
+                                      ? BATTERY_CHARGE_CALIB_POLL_MS
+                                      : BATTERY_CHARGER_POLL_MS;
+    if (batChargerPollDelay++ >= (int)batPollMs) {
+      batChargerPollDelay = 0;
+      sampleBatteryAndCharger(); // updates batteryAdcDisplay + batteryLevel when charging
+    }
+    printChargeCalibrationDebug();
+
+    // Battery % / low-power from display ADC (charger-aware)
     if (batReadDelay++ >= 30000 || getFirstBatReading) {
-      // Every 30 seconds or first reading
+      if (getFirstBatReading) {
+        sampleBatteryAndCharger();
+      }
       getFirstBatReading = false;
       batReadDelay = 0;
-      
-      int adcValue = analogRead(ADC_BATTERY);
-      batteryLevel = map(adcValue, BAT_MIN_COUNT, BAT_MAX_COUNT, 0, 100); // Assuming a 12-bit ADC (3800 Max count)
-      
-      if (batteryLevel > 100){
-        batteryLevel = 100; // Cap at 100%
-      }
-      if (batteryLevel <= 0){
-        batteryLevel = 0;
-      } 
-      if(adcValue < BAT_MIN_COUNT){
-        batteryLow = true;
-      }else{
-        batteryLow = false;
-      }
 
       if (batteryLow && !batteryPowerSaveActive) {
         applyBatteryPowerSave();
@@ -1110,8 +1599,8 @@ void GeneralTask(void *parameter) {
         clearBatteryPowerSave();
       }
 
-      // Soft alarm: % below threshold — LCD + beep, up to BAT_LOW_ALARM_REPEAT times
-      if (!batteryLow && !batteryPowerSaveActive) {
+      // Soft alarm: % below threshold — LCD + beep (not while charger plugged in)
+      if (!batteryLow && !batteryPowerSaveActive && !isChargerPlugged()) {
         if (batteryLevel < BAT_LOW_ALARM) {
           if (!batteryAlarmLatched) {
             batteryAlarmLatched = true;
@@ -1124,6 +1613,8 @@ void GeneralTask(void *parameter) {
           batteryLowAlarmRepeatCount = 0;
           batteryAlarmNextBeepMs = 0;
         }
+      } else if (isChargerPlugged()) {
+        suppressBatteryLowBuzzerWhileCharging();
       }
 
       newBatReadingAvailable = true;
@@ -1171,7 +1662,13 @@ void wifiConnectTask(void *parameter) {
       readWifiCredFromFlash();
 
       bt_StartServer();
-      bt_StartAdvertising();
+      // Advertise only while unpaired so Base/app can find us for pairing.
+      // Once paired, stay quiet — Base keeps a permanent GATT link if in range.
+      if (!isUnitPaired()) {
+        bt_StartAdvertising();
+      } else {
+        bt_StopAdvertising();
+      }
       
       if (!password.isEmpty() && !ssid.isEmpty()) {
         // Use Wifi Connection
@@ -1220,6 +1717,7 @@ void wifiConnectTask(void *parameter) {
           }
         }
         if (isBluetoothConnected &&
+            !btOpsActive && !btTagListenActive &&
             (case2LastPairingMs == 0 ||
              (millis() - case2LastPairingMs) >= PAIRING_NOTIFY_RETRY_MS)) {
           requestFreshMqttBrokerIp = true;
@@ -1302,9 +1800,9 @@ void wifiConnectTask(void *parameter) {
         digitalWrite(LED_WIFI_CONNECTED, HIGH); // Red
         wifiConnectStartedMs = 0;
 
-        // WiFi.begin() often kills NimBLE advertising — restart so the base
-        // can reconnect BLE (blue LED) after coming back in range.
-        if (pServer != nullptr && pServer->getConnectedCount() == 0) {
+        // WiFi.begin() often kills NimBLE advertising — restore only if unpaired
+        if (!isUnitPaired() && pServer != nullptr &&
+            pServer->getConnectedCount() == 0) {
           bt_StartAdvertising();
         }
 
@@ -1350,8 +1848,21 @@ void wifiConnectTask(void *parameter) {
                    PRINT_WIFI_DEBUG);
         mqttServer.setServer(serverIP, 1883);
         mqttServer.setCallback(mqttRx);
-        // NTP after MQTT — do not delay broker connect on LAN-only networks
-        wifiCasePtr = 5;
+        // Unpaired / SHOESH: stay off MQTT unless actively pairing with creds
+        // (classic app PAIR needs MQTT for #DISCOVER).
+        if (isPairing && (!ssid.isEmpty() && !password.isEmpty() &&
+                          serverIP[0] != '\0')) {
+          mqttBlockedByBase = false;
+          gotWifiCredentials = true;
+          wifiCasePtr = 5;
+        } else if (mqttBlockedByBase ||
+                   (!isUnitPaired() && !gotWifiCredentials)) {
+          mqttBlockedByBase = true;
+          pendingMqttDisconnect = true;
+          wifiCasePtr = 15;
+        } else {
+          wifiCasePtr = 5;
+        }
       } else {
         // Still associating — after timeout, ask Base for fresh WiFi creds over BLE
         // (wrong SSID/password in flash will never succeed by retrying alone).
@@ -1367,8 +1878,9 @@ void wifiConnectTask(void *parameter) {
           requestFreshMqttBrokerIp = true;
           digitalWrite(LED_WIFI_CONNECTED, LOW);
 
-          // Make sure Base can see / reconnect to us
-          if (pServer != nullptr && pServer->getConnectedCount() == 0) {
+          // Unpaired only: advertise so Base can push wificred
+          if (!isUnitPaired() && pServer != nullptr &&
+              pServer->getConnectedCount() == 0) {
             bt_StartAdvertising();
           }
           if (isBluetoothConnected) {
@@ -1430,7 +1942,8 @@ void wifiConnectTask(void *parameter) {
         // Broker unreachable / wrong IP or MQTT user — ask Base for fresh
         // wificred over BLE (same /24 does not mean the broker is alive).
         requestFreshMqttBrokerIp = true;
-        if (isBluetoothConnected &&
+        if (requestFreshMqttBrokerIp && isBluetoothConnected &&
+            !btOpsActive && !btTagListenActive &&
             (lastPairingNotifyMs == 0 ||
              (millis() - lastPairingNotifyMs) >= PAIRING_NOTIFY_RETRY_MS)) {
           bt_NotifyStatus(CMD_BT_IDLE);
@@ -1438,8 +1951,8 @@ void wifiConnectTask(void *parameter) {
           lastPairingNotifyMs = millis();
           PrintDebug("MQTT down — sent PAIRING (request wificred from Base)",
                      PRINT_WIFI_DEBUG);
-        } else if (!isBluetoothConnected && pServer != nullptr &&
-                   pServer->getConnectedCount() == 0) {
+        } else if (!isUnitPaired() && !isBluetoothConnected &&
+                   pServer != nullptr && pServer->getConnectedCount() == 0) {
           bt_StartAdvertising();
         }
 
@@ -1479,7 +1992,7 @@ void wifiConnectTask(void *parameter) {
       Serial.printf("%s Stack free: %u bytes\n", pcTaskGetName(NULL),
                     uxTaskGetStackHighWaterMark(ConnectWiFiTaskHandle));
       reportTaskStacks("after MQTT subscribe");
-      retry = 3; // Ping Retry
+      retry = 6; // Ping Retry
       wifiCasePtr++;
     } break;
 
@@ -1487,6 +2000,19 @@ void wifiConnectTask(void *parameter) {
     case 7: {
       if (mqttBlockedByBase) {
         wifiCasePtr = 15;
+        break;
+      }
+      // Unpaired Pairing…: stay on broker for #DISCOVER — do not wait for PING.
+      // (#DEVICE_ID already sent; Base does not ACK it. PING would be ignored
+      // or answered with UNPAIR until the app opens the pair window.)
+      if (!isUnitPaired() && isPairing && mqttServer.connected()) {
+        PrintDebug("Pairing: MQTT subscribed — waiting for #DISCOVER (no PING)",
+                   PRINT_WIFI_DEBUG);
+        isMqttServiceConnected = true;
+        digitalWrite(LED_MQTT_CONNECTED, HIGH);
+        pingDeadlineMs = 0;
+        retry = 3;
+        wifiCasePtr = 9;
         break;
       }
       mqttSendPing();
@@ -1498,6 +2024,7 @@ void wifiConnectTask(void *parameter) {
     // Wait Base Response
     case 8: {
       if (mqttBlockedByBase) {
+        PrintDebug("MQTT Blocked by Base", PRINT_WIFI_DEBUG);
         wifiCasePtr = 15;
         break;
       }
@@ -1523,15 +2050,22 @@ void wifiConnectTask(void *parameter) {
         retry--;
 
         if (retry <= 0) {
-          // During pairing the base often ignores #PING until the device is
-          // in its paired list / app pair mode — but broker connect is enough
-          // to receive #DISCOVER. Do not stay stuck on "MQTT...".
+          // Broker up is enough for #DISCOVER during Pairing… (paired or not).
           if (isPairing && mqttServer.connected()) {
             PrintDebug("Pairing: MQTT broker up — continue without PING ACK",
                        PRINT_WIFI_DEBUG);
             isMqttServiceConnected = true;
             digitalWrite(LED_MQTT_CONNECTED, HIGH);
             retry = 3;
+            wifiCasePtr = 9;
+            break;
+          }
+          // Unpaired non-pairing: do not reconnect-loop on missing PING
+          if (!isUnitPaired() && mqttServer.connected()) {
+            PrintDebug("Unpaired: MQTT up, skip PING reconnect loop",
+                       PRINT_WIFI_DEBUG);
+            isMqttServiceConnected = true;
+            digitalWrite(LED_MQTT_CONNECTED, HIGH);
             wifiCasePtr = 9;
             break;
           }
@@ -1567,15 +2101,21 @@ void wifiConnectTask(void *parameter) {
         if (mqttServer.connected()) {
           mqttServer.disconnect();
         }
-        // Ensure base can find us again over BLE when back in range
-        if (!isBluetoothConnected) {
+        // Unpaired only: advertise so Base can find us again
+        if (!isUnitPaired() && !isBluetoothConnected) {
           bt_StartAdvertising();
         }
         wifiCasePtr = 3;
       } else if (!mqttServer.connected()) {
-        PrintDebug("Lost MQTT Connection", PRINT_WIFI_DEBUG);
-        isMqttServiceConnected = false;
-        wifiCasePtr = 5; // Reconnect MQTT (WiFi still up)
+        if (!isUnitPaired() && !isPairing) {
+          mqttBlockedByBase = true;
+          isMqttServiceConnected = false;
+          wifiCasePtr = 15;
+        } else {
+          PrintDebug("Lost MQTT Connection", PRINT_WIFI_DEBUG);
+          isMqttServiceConnected = false;
+          wifiCasePtr = 5; // Reconnect MQTT (WiFi still up)
+        }
       }
 
       // Push stored measurements when online (session may stay open).
@@ -1599,35 +2139,29 @@ void wifiConnectTask(void *parameter) {
         }
       }
 
-      // Keep BLE discoverable after WiFi/MQTT roam (coexistence can stop advertising)
       if (pServer != nullptr) {
-        const uint32_t blePeers = pServer->getConnectedCount();
-        isBluetoothConnected = (blePeers > 0);
-        if (blePeers == 0) {
-          static unsigned long lastBleAdvRefreshMs = 0;
-          if ((millis() - lastBleAdvRefreshMs) > 10000UL) {
-            lastBleAdvRefreshMs = millis();
-            NimBLEAdvertising *pAdv = NimBLEDevice::getAdvertising();
-            if (pAdv == nullptr || !pAdv->isAdvertising()) {
-              bt_StartAdvertising();
-            }
-          }
-        }
+        isBluetoothConnected = (pServer->getConnectedCount() > 0);
       }
 
       vTaskDelay(500 / portTICK_PERIOD_MS);
     } break;
 
-    // Base rejected via BLE SHOESH — keep WiFi/BLE, do not MQTT until pair/new creds
+    // Base rejected via BLE SHOESH — keep WiFi/BLE, do not MQTT until
+    // pairing (with stored/BT creds) or a fresh BLE credential push.
     case 15: {
       if (!mqttBlockedByBase) {
-        // Cleared by pairing start or new wificred
         if (!ssid.isEmpty() && !password.isEmpty()) {
           wifiCasePtr = 3;
         } else {
           wifiCasePtr = 1;
         }
-      } else if (isPairing) {
+      } else if (isPairing && !ssid.isEmpty() && !password.isEmpty() &&
+                 serverIP[0] != '\0') {
+        // Classic PAIR: need MQTT on the broker to hear #DISCOVER
+        mqttBlockedByBase = false;
+        gotWifiCredentials = true;
+        wifiCasePtr = (WiFi.status() == WL_CONNECTED) ? 5 : 3;
+      } else if (isPairing && gotWifiCredentials) {
         mqttBlockedByBase = false;
         wifiCasePtr = 5;
       }
@@ -2020,82 +2554,96 @@ String GetMacAddress2() {
   PrintDebug(macStr, PRINT_GENERAL_DEBUG);
   return macStr;
 }
+static void lcdCopyPrintable(char *dst, size_t n, const char *src) {
+  if (!dst || n == 0) {
+    return;
+  }
+  if (!src) {
+    src = "";
+  }
+  size_t i = 0;
+  for (; i + 1 < n && src[i]; i++) {
+    const unsigned char c = (unsigned char)src[i];
+    dst[i] = (c >= 32 && c < 127) ? (char)c : ' ';
+  }
+  dst[i] = '\0';
+}
+
+static void lcdPrintRow(uint8_t row, const char *text) {
+  char padded[17];
+  snprintf(padded, sizeof(padded), "%-16.16s", text ? text : "");
+  lcd_i2c.setCursor(0, row);
+  lcd_i2c.print(padded);
+}
+
+static void chargeCalFormatLine2(char *buf, size_t n) {
+  snprintf(buf, n, "%4d %4d %3d%%", (int)chargeCalVinAdc, (int)chargeCalIchgAdc,
+           batteryPercentForCalUi());
+}
+
 void lcdWrite(const char* line1, const char* line2, bool showMeasureCnt) {
   char buffer1[17];
   char buffer2[17];
   char percent[6];  // " 100%"
-  char measureCount[7];  // " (999)"
+  char measureCount[8];
 
-  strlcpy(lcdLine1, line1 ? line1 : "", sizeof(lcdLine1));
-  strlcpy(lcdLine2, line2 ? line2 : "", sizeof(lcdLine2));
+  lcdCopyPrintable(lcdLine1, sizeof(lcdLine1), line1);
+  lcdCopyPrintable(lcdLine2, sizeof(lcdLine2), line2);
   lcdShowMeasureCnt = showMeasureCnt;
   lcdHasContent = true;
 
-  // Format Measurements Count safely
-  snprintf(measureCount, sizeof(measureCount), " (%d)", iotDataCount);
-
-  // Format percent safely
+  const int count = (iotDataCount < 0) ? 0 : iotDataCount;
+  snprintf(measureCount, sizeof(measureCount), " (%d)", count);
   snprintf(percent, sizeof(percent), " %d%%", batteryLevel);
 
-  // ---- LINE 1 ----
-  int textWidth = 16 - strlen(measureCount);
-
-  if(showMeasureCnt){
-    snprintf(
-      buffer1, 
-      sizeof(buffer1), 
-      "%-*.*s%s", textWidth, textWidth, line1, measureCount
-    );
-  }else{
-    snprintf(
-      buffer1, 
-      sizeof(buffer1), 
-      "%-16.16s", line1
-    );
-  }
-  
-  // ---- LINE 2 ----
-  char right[12];
-  if (SHOW_ADC_COUNT) {
-    // 4-digit ADC + percent, e.g. "1234 85%"
-    int adcValue = analogRead(ADC_BATTERY);
-    snprintf(right, sizeof(right), "%4d%s", adcValue, percent);
-  } else {
-    snprintf(right, sizeof(right), "%s", percent);
-  }
-  textWidth = 16 - (int)strlen(right);
+  int textWidth = 16 - (int)strlen(measureCount);
   if (textWidth < 0) {
     textWidth = 0;
   }
-  snprintf(buffer2, sizeof(buffer2), "%-*.*s%s", textWidth, textWidth, line2,
-           right);
 
-  // ---- LCD UPDATE ----
-  lcd_i2c.setCursor(0, 0);
-  lcd_i2c.print(buffer1);
+  if (showMeasureCnt) {
+    snprintf(buffer1, sizeof(buffer1), "%-*.*s%s", textWidth, textWidth,
+             lcdLine1, measureCount);
+  } else {
+    snprintf(buffer1, sizeof(buffer1), "%-16.16s", lcdLine1);
+  }
 
-  lcd_i2c.setCursor(0, 1);
-  lcd_i2c.print(buffer2);
+  if (SHOW_CHARGER_CALIBRATION) {
+    chargeCalFormatLine2(buffer2, sizeof(buffer2));
+  } else {
+    char right[12];
+    if (SHOW_ADC_COUNT) {
+      snprintf(right, sizeof(right), "%4d%s", batteryAdcDisplay, percent);
+    } else {
+      snprintf(right, sizeof(right), "%s", percent);
+    }
+    textWidth = 16 - (int)strlen(right);
+    if (textWidth < 0) {
+      textWidth = 0;
+    }
+    snprintf(buffer2, sizeof(buffer2), "%-*.*s%s", textWidth, textWidth,
+             lcdLine2, right);
+  }
+
+  lcdPrintRow(0, buffer1);
+  lcdPrintRow(1, buffer2);
 }
 void lcdWrite(const char* line1, const char* line2) {
-  char buffer1[17];
-  char buffer2[17];
-  char percent[6];  // " 100%"
-
-  strlcpy(lcdLine1, line1 ? line1 : "", sizeof(lcdLine1));
-  strlcpy(lcdLine2, line2 ? line2 : "", sizeof(lcdLine2));
+  lcdCopyPrintable(lcdLine1, sizeof(lcdLine1), line1);
+  lcdCopyPrintable(lcdLine2, sizeof(lcdLine2), line2);
   lcdShowMeasureCnt = false;
   lcdHasContent = true;
-  
-  snprintf(buffer1, sizeof(buffer1), "%-16.16s", line1);
-  snprintf(buffer2, sizeof(buffer2), "%-16.16s", line2);
 
-  // ---- LCD UPDATE ----
-  lcd_i2c.setCursor(0, 0);
-  lcd_i2c.print(buffer1);
+  if (SHOW_CHARGER_CALIBRATION) {
+    char buffer2[17];
+    chargeCalFormatLine2(buffer2, sizeof(buffer2));
+    lcdPrintRow(0, lcdLine1);
+    lcdPrintRow(1, buffer2);
+    return;
+  }
 
-  lcd_i2c.setCursor(0, 1);
-  lcd_i2c.print(buffer2);
+  lcdPrintRow(0, lcdLine1);
+  lcdPrintRow(1, lcdLine2);
 }
 void lcdWrite(String line1, String line2) {
   lcdWrite(line1.c_str(), line2.c_str());
@@ -2171,7 +2719,7 @@ void applyBatteryPowerSave() {
   digitalWrite(LED_BLUETOOTH, LOW);
   digitalWrite(LED_WIFI_CONNECTED, LOW);
   digitalWrite(LED_MQTT_CONNECTED, LOW);
-  digitalWrite(TAG_LED, LOW);
+  //digitalWrite(LED_TAG, LOW);
   
   setCpuFrequencyMhz(80);
   // LCD/I2C only from loop() — avoid Wire from FreeRTOS tasks
@@ -2312,6 +2860,7 @@ void uuid4_hex(char out[33]) {
 
 // MQTT
 void mqttRx(char *topic, byte *payload, unsigned int length) {
+  noteLcdActivity();
   Serial.print("MQTT RX: ");
   Serial.write(payload, length);
   Serial.println();
@@ -2339,22 +2888,43 @@ void mqttRx(char *topic, byte *payload, unsigned int length) {
 
   
   // Broadcast RX --------------------------------------------------------------
-  
-  if (_topic == MQTT_TOPIC_TO_IOT) {
+  // Match JSON topic or the broker topic (Base may omit / alter JSON "topic").
+  const bool isBroadcastToIot =
+      (_topic == MQTT_TOPIC_TO_IOT) ||
+      (topic && strcmp(topic, MQTT_TOPIC_TO_IOT.c_str()) == 0);
+
+  if (isBroadcastToIot) {
 
     // Pair - Device ID Request
     if (_cmd == MQTT_CMD_DISCOVER) {
-      if (isPairing) {
-        
-        // IOT Type
-        const char *iotType = _payloadJson[JSON_IOT_TYPE].as<const char *>();
-        if (!iotType)
-          return;
+      // Answer when Pairing… OR unpaired (UI may still be entering CASE_PAIR
+      // while MQTT is already up — that gap was ignoring #DISCOVER until timeout).
+      if (!isPairing && isUnitPaired()) {
+        PrintDebug("DISCOVER ignored (paired, not in pair mode)",
+                   PRINT_WIFI_DEBUG);
+      } else {
+        if (!isPairing) {
+          // Latch pair mode so UI enters CASE_PAIR; reply immediately.
+          isPairing = true;
+          // App-driven discover — do not arm STOP×5 timeout
+        }
 
-        if (strcmp(iotType, IOT_TYPE_WHEEL) != 0) {
+        String iotType = "";
+        if (!_payloadJson.isNull() && !_payloadJson[JSON_IOT_TYPE].isNull()) {
+          iotType = _payloadJson[JSON_IOT_TYPE].as<String>();
+        } else if (!doc["payload"]["iotType"].isNull()) {
+          iotType = doc["payload"]["iotType"].as<String>();
+        }
+
+        iotType.trim();
+        if (iotType.isEmpty()) {
+          PrintDebug("DISCOVER missing iotType", PRINT_ERRORS);
+          return;
+        }
+
+        if (!iotType.equalsIgnoreCase(IOT_TYPE_WHEEL)) {
           iotTypeError = true;
-          PrintDebug(String("IotType (Distance Wheel) Mismatch: ") +
-                         String(iotType),
+          PrintDebug(String("IotType (Distance Wheel) Mismatch: ") + iotType,
                      PRINT_GENERAL_DEBUG);
           return;
         }
@@ -2367,6 +2937,7 @@ void mqttRx(char *topic, byte *payload, unsigned int length) {
         mqttPacket[MQTT_JSON_CMD] = MQTT_CMD_DISCOVER;
 
         mqttTX(mqttPacket, MQTT_TOPIC_FROM_IOT);
+        PrintDebug("DISCOVER reply sent", PRINT_WIFI_DEBUG);
       }
     }
   
@@ -2461,11 +3032,16 @@ void mqttRx(char *topic, byte *payload, unsigned int length) {
       mqttTX(mqttPacket, MQTT_TOPIC_FROM_IOT);
     }
 
-    // UNPAIR MONITOR — base removed us from paired list; stop MQTT until re-pair
+    // UNPAIR MONITOR — base removed us from paired list (only if we are on WiFi/MQTT)
     if (_cmd == MQTT_CMD_UNPAIR_MONITOR) {
-      androidConnected = false;
+      // While Pairing… we reconnect MQTT with stored creds; Base may still
+      // reply to #PING with UNPAIR until the app #DISCOVER window opens —
+      // ignore so classic PAIR can complete.
+      if (isPairing) {
+        PrintDebug("MQTT UNPAIR ignored (pairing)", PRINT_BT_DEBUG);
+        return;
+      }
       connectedDeviceId = fromDeviceId;
-      isRunningLive = false;
 
       // Ack while MQTT is still up
       MqttJsonDoc mqttPacket;
@@ -2476,16 +3052,7 @@ void mqttRx(char *topic, byte *payload, unsigned int length) {
       mqttPacket[MQTT_JSON_CMD] = MQTT_CMD_UNPAIR_MONITOR;
       mqttTX(mqttPacket, MQTT_TOPIC_FROM_IOT);
 
-      // Same effect as BLE SHOESH: keep WiFi/BLE, do not MQTT until pair/new creds
-      mqttBlockedByBase = true;
-      gotPing = false;
-      pingDeadlineMs = 0;
-      isMqttServiceConnected = false;
-      digitalWrite(LED_MQTT_CONNECTED, LOW);
-      pendingMqttDisconnect = true;
-      wifiCasePtr = 15;
-      buzzerOn(2, 80, 60);
-      PrintDebug("UNPAIR_MONITOR: MQTT stopped to this base", PRINT_GENERAL_DEBUG);
+      requestUnpairFromBase("MQTT #UNPAIR_MONITOR");
     }
 
     // SYNC SETTINGS (ticks/m from app Sync button — ack back to app)
@@ -2537,11 +3104,14 @@ void mqttRx(char *topic, byte *payload, unsigned int length) {
 
       // Monitor Doc ID — required for a full pair ack
       const char *monId = _payloadJson[JSON_MON_DOC_ID].as<const char *>();
+      if (!monId || !monId[0]) {
+        monId = _payloadJson["monId"].as<const char *>();
+      }
       if (monId && monId[0]) {
         strlcpy(settingsMonDocId, monId, sizeof(settingsMonDocId));
         PrintDebug(String("FOUND_MONITOR monDocId: ") + settingsMonDocId,
                    PRINT_FLASH_DEBUG);
-      } else if (!newSettingsRecieved) {
+      } else if (!newSettingsRecieved && settingsMonDocId[0] == '\0') {
         PrintDebug("FOUND_MONITOR missing monDocId and no settings to apply",
                    PRINT_ERRORS);
         return;
@@ -2549,13 +3119,16 @@ void mqttRx(char *topic, byte *payload, unsigned int length) {
 
       // User Doc ID
       const char *userId = _payloadJson[JSON_USER_DOC_ID].as<const char *>();
+      if (!userId || !userId[0]) {
+        userId = _payloadJson["userId"].as<const char *>();
+      }
       if (userId && userId[0]) {
         strlcpy(settingsUserDocId, userId, sizeof(settingsUserDocId));
         PrintDebug(String("FOUND_MONITOR userDocId: ") + settingsUserDocId,
                    PRINT_FLASH_DEBUG);
       }
 
-      if (monId && monId[0]) {
+      if (settingsMonDocId[0]) {
         MqttJsonDoc mqttPacket;
 
         mqttPacket[MQTT_JSON_FROM_DEVICE_ID] = myDeviceId;
@@ -2565,6 +3138,9 @@ void mqttRx(char *topic, byte *payload, unsigned int length) {
 
         mqttTX(mqttPacket, MQTT_TOPIC_FROM_IOT);
         androidPaired = true;
+        mqttBlockedByBase = false;
+        saveSettingsToFlash();
+        bt_StopAdvertising(); // paired — Base keeps permanent link if connected
 
         // New / re-paired units often never got #SYNC (no PING ACK during
         // pair, or iotType was empty). Pull operators now that settings exist.
@@ -2700,6 +3276,12 @@ bool mqttTXLarge(const JsonDocument &msg, const String &topic, size_t maxBytes) 
   return ok;
 }
 void mqttSendPing() {
+  // Unpaired + not pairing: do not PING (Base replies SHOESH/UNPAIR).
+  // While Pairing… still skip PING — broker subscribe is enough for #DISCOVER;
+  // PING before the app opens the pair window just causes UNPAIR noise.
+  if (!isUnitPaired()) {
+    return;
+  }
   gotPing = false;
   MqttJsonDoc mqttPacket;
 
@@ -2966,13 +3548,13 @@ class BT_ServerCallbacks : public NimBLEServerCallbacks {
   void onConnect(NimBLEServer *pServer, NimBLEConnInfo &connInfo) {
     PrintDebug("BT Client connected", PRINT_BT_DEBUG);
     isBluetoothConnected = true;
-    // Do NOT flash blue / beep here — Base reconnects after every power cycle
-    // and would leave the LED blinking forever while the link stays up.
-    // Flash only when Android starts tag listen (tag:req).
+    // Single central (Base): stop advertising so the app cannot join in parallel
+    bt_StopAdvertising();
 
-    // Only ask Base for wificred when we explicitly need it.
-    // Do NOT PAIRING on every phone BLE connect (breaks cal/tag/ops acks).
-    if (isPairing || requestFreshMqttBrokerIp) {
+    // Only ask Base for wificred when we explicitly need it — never during
+    // phone ops/tag/cal (PAIRING would steal the app's BLE acks).
+    if ((isPairing || requestFreshMqttBrokerIp) &&
+        !btOpsActive && !btTagListenActive) {
       bt_NotifyStatus(CMD_BT_IDLE);
       bt_NotifyStatus(CMD_BT_PAIRING);
       lastPairingNotifyMs = millis();
@@ -2982,14 +3564,18 @@ class BT_ServerCallbacks : public NimBLEServerCallbacks {
   void onDisconnect(NimBLEServer *pServer, NimBLEConnInfo &connInfo, int reason) {
     Serial.printf("BT Client disconnected: %s \n",
                   connInfo.getAddress().toString().c_str());
-    isBluetoothConnected = false;
-    btLedFlashUntilTag = false;
-    btTagListenActive = false;
-    btTagListenDeadlineMs = 0;
-    btOpsReset(true);
-    // Full advert payload (name + service UUID) — bare startAdvertising() is not enough
-    // after WiFi roam, and base needs this to reconnect the blue LED link.
-    bt_StartAdvertising();
+    const uint32_t left = pServer != nullptr ? pServer->getConnectedCount() : 0;
+    isBluetoothConnected = left > 0;
+    if (!isBluetoothConnected) {
+      btLedFlashUntilTag = false;
+      btTagListenActive = false;
+      btTagListenDeadlineMs = 0;
+      btOpsReset(true);
+    }
+    // Re-advertise only while unpaired (pairing / first Base link)
+    if (!isUnitPaired()) {
+      bt_StartAdvertising();
+    }
   }
 };
 class BT_HandshakeCallbacks : public NimBLECharacteristicCallbacks {
@@ -3120,21 +3706,49 @@ class BT_HandshakeCallbacks : public NimBLECharacteristicCallbacks {
       return;
     }
 
-    // Base reject: not paired — stop MQTT to this broker (keep BLE for pairing)
+    // App Scan — finish pair over BLE (monDocId + userId).
+    if (rxData.startsWith(CMD_BT_PAIR_OK_CMD)) {
+      String rest = rxData.substring(CMD_BT_PAIR_OK_CMD.length());
+      int i1 = rest.indexOf('>');
+      int i2 = (i1 >= 0) ? rest.indexOf('>', i1 + 1) : -1;
+      String monId = (i1 >= 0) ? rest.substring(0, i1) : rest;
+      String userId = "";
+      String iotType = "";
+      if (i1 >= 0) {
+        if (i2 >= 0) {
+          userId = rest.substring(i1 + 1, i2);
+          iotType = rest.substring(i2 + 1);
+        } else {
+          userId = rest.substring(i1 + 1);
+        }
+      }
+      monId.trim();
+      userId.trim();
+      iotType.trim();
+      if (monId.isEmpty()) {
+        bt_NotifyStatus(CMD_BT_PAIR_ERR + String("missing_id"));
+        return;
+      }
+      strlcpy(pendingPairMonDocId, monId.c_str(), sizeof(pendingPairMonDocId));
+      strlcpy(pendingPairUserDocId, userId.c_str(), sizeof(pendingPairUserDocId));
+      strlcpy(pendingPairIotType, iotType.c_str(), sizeof(pendingPairIotType));
+      pendingApplyPairOk = true;
+      bt_NotifyStatus(CMD_BT_PAIR_OK_ACK);
+      PrintDebug(String("BT pair:ok mon=") + monId + " user=" + userId +
+                     " len=" + String(rxData.length()),
+                 PRINT_BT_DEBUG);
+      return;
+    }
+
+    // Base reject: not on paired list (often delivered later over BLE when
+    // Unpair happened while this unit was out of WiFi range).
     if (rxData.equalsIgnoreCase(CMD_BT_SHOESH) ||
         rxData.startsWith(CMD_BT_SHOESH)) {
       if (isPairing) {
         PrintDebug("BT SHOESH ignored (pairing)", PRINT_BT_DEBUG);
         return;
       }
-      mqttBlockedByBase = true;
-      gotPing = false;
-      pingDeadlineMs = 0;
-      isMqttServiceConnected = false;
-      digitalWrite(LED_MQTT_CONNECTED, LOW);
-      pendingMqttDisconnect = true; // wifi task disconnects PubSubClient
-      wifiCasePtr = 15;
-      PrintDebug("BT SHOESH: MQTT stopped to this base", PRINT_BT_DEBUG);
+      requestUnpairFromBase("BLE SHOESH");
       return;
     }
 
@@ -3226,8 +3840,9 @@ class BT_HandshakeCallbacks : public NimBLECharacteristicCallbacks {
 
     PrintDebug("BT Client subscribed to notifications", PRINT_BT_DEBUG);
 
-    // Base listening — only PAIRING when we need wificred (not on phone cal/tag)
-    if (isPairing || requestFreshMqttBrokerIp) {
+    // Base listening — only PAIRING when needing wificred (not phone ops/tag/cal)
+    if ((isPairing || requestFreshMqttBrokerIp) &&
+        !btOpsActive && !btTagListenActive) {
       bt_NotifyStatus(CMD_BT_IDLE);
       bt_NotifyStatus(CMD_BT_PAIRING);
       lastPairingNotifyMs = millis();
@@ -3453,32 +4068,56 @@ void bt_StartServer() {
   // Create Server
   pServer = NimBLEDevice::createServer();
   pServer->setCallbacks(new BT_ServerCallbacks());
-  pServer->advertiseOnDisconnect(true);
+  // We control advertising: on only while unpaired (see bt_StartAdvertising)
+  pServer->advertiseOnDisconnect(false);
 
   // Create Comms Service
   pService = pServer->createService(SERVICE_UUID);
   pChar = pService->createCharacteristic(
       CHAR_UUID,
-      NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::NOTIFY);
+      NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::NOTIFY,
+      512);
   pChar->setCallbacks(new BT_HandshakeCallbacks());
   pChar->setValue(CMD_BT_IDLE.c_str());
   pService->start();
 
   PrintDebug((String("BT Server Started: ") + myDeviceId), PRINT_BT_DEBUG);
 }
-void bt_StartAdvertising() {
+void bt_StopAdvertising() {
+  NimBLEAdvertising *pAdv = NimBLEDevice::getAdvertising();
+  if (pAdv == nullptr || !pAdv->isAdvertising()) {
+    return;
+  }
+  NimBLEDevice::stopAdvertising();
+  PrintDebug("BT Advertising Stopped", PRINT_BT_DEBUG);
+}
+
+void bt_StartAdvertising(bool forceRestart) {
   if (pServer == nullptr) {
     return;
   }
-  // Already linked — advertising is off by design while connected
-  if (pServer->getConnectedCount() > 0) {
-    isBluetoothConnected = true;
+  const uint32_t n = pServer->getConnectedCount();
+  isBluetoothConnected = n > 0;
+
+  // Paired units do not advertise — Base holds a permanent link when in range.
+  if (isUnitPaired()) {
+    bt_StopAdvertising();
     return;
   }
-  isBluetoothConnected = false;
+  // Already linked (Base): do not advertise for a second central (app)
+  if (n > 0) {
+    bt_StopAdvertising();
+    return;
+  }
 
   NimBLEAdvertising *pAdv = NimBLEDevice::getAdvertising();
   if (pAdv == nullptr) {
+    return;
+  }
+  // Case 11 (PAIR wait) and wifiCase 2 call this every loop / few seconds.
+  // Stop+restart while already advertising aborts an in-flight Base connect
+  // ("saw advert, connect failed"). Only restart when forced (pair-state change).
+  if (pAdv->isAdvertising() && !forceRestart) {
     return;
   }
   if (pAdv->isAdvertising()) {
@@ -3490,12 +4129,22 @@ void bt_StartAdvertising() {
   advData.addServiceUUID(SERVICE_UUID);
   pAdv->setAdvertisementData(advData);
 
+  // Scan response: full name + compact GeoFence mfg (unpaired / open for pair)
   NimBLEAdvertisementData scanResp;
-  scanResp.setName(myDeviceId.c_str()); // full name delivered in scan response
+  scanResp.setName(myDeviceId.c_str());
+  std::string mfg;
+  mfg.push_back((char)BLE_MFG_COMPANY_LO);
+  mfg.push_back((char)BLE_MFG_COMPANY_HI);
+  mfg.push_back('G');
+  mfg.push_back('F');
+  mfg.push_back((char)1); // unpaired / open for Scan
+  mfg.push_back((char)bleIotTypeCode());
+  scanResp.setManufacturerData(mfg);
   pAdv->setScanResponseData(scanResp);
 
   NimBLEDevice::startAdvertising();
-  PrintDebug((String("BT Advertising Started:  ") + myDeviceId), PRINT_BT_DEBUG);
+  PrintDebug(String("BT Advertising Started: ") + myDeviceId + " (unpaired)",
+             PRINT_BT_DEBUG);
 }
 
 // Read/Write Prevs (Credentials)
@@ -3549,6 +4198,11 @@ void saveSettingsToFlash() {
 
   prefs.begin(FLASH_SETTINGS, false); // read-write
 
+  memset(_iotType, 0, sizeof(_iotType));
+  memset(_iotName, 0, sizeof(_iotName));
+  memset(_uid, 0, sizeof(_uid));
+  memset(_monid, 0, sizeof(_monid));
+
   prefs.getString(FLASH_SET_IOT_NAME, _iotName, sizeof(_iotName));
   prefs.getString(FLASH_SET_IOT_TYPE, _iotType, sizeof(_iotType));
   prefs.getString(FLASH_SET_MONITOR_DOC_ID, _monid, sizeof(_monid));
@@ -3558,14 +4212,22 @@ void saveSettingsToFlash() {
     _ticks = (float)prefs.getInt(FLASH_SET_TICKS_PER_M, 20);
   }
 
-  // Save New — remove first so NVS accepts a different-length string
-  if (strcmp(settingsMonDocId, _monid) != 0) {
-    prefs.remove(FLASH_SET_MONITOR_DOC_ID);
-    prefs.putString(FLASH_SET_MONITOR_DOC_ID, settingsMonDocId);
+  // Save New — remove first so NVS accepts a different-length string.
+  // During unpair, never revive monDocId/userDocId from the old NVS values.
+  if (settingsMonDocId[0] == '\0' && _monid[0] != '\0' && !pendingApplyUnpair) {
+    strlcpy(settingsMonDocId, _monid, sizeof(settingsMonDocId));
   }
-  if (strcmp(settingsUserDocId, _uid) != 0) {
+  if (pendingApplyUnpair || strcmp(settingsMonDocId, _monid) != 0) {
+    prefs.remove(FLASH_SET_MONITOR_DOC_ID);
+    if (settingsMonDocId[0] != '\0') {
+      prefs.putString(FLASH_SET_MONITOR_DOC_ID, settingsMonDocId);
+    }
+  }
+  if (pendingApplyUnpair || strcmp(settingsUserDocId, _uid) != 0) {
     prefs.remove(FLASH_SET_USER_DOC_ID);
-    prefs.putString(FLASH_SET_USER_DOC_ID, settingsUserDocId);
+    if (settingsUserDocId[0] != '\0') {
+      prefs.putString(FLASH_SET_USER_DOC_ID, settingsUserDocId);
+    }
   }
   if (strcmp(settingsIotType, _iotType) != 0) {
     prefs.remove(FLASH_SET_IOT_TYPE);
@@ -3589,6 +4251,98 @@ void saveSettingsToFlash() {
                  FLASH_SET_TICKS_PER_M + String(": ") + settingsTicksPerMeter,
              PRINT_FLASH_DEBUG);
 }
+
+// Safe from MQTT / NimBLE callbacks — RAM only; flash/LCD/advertise in UI task.
+static void requestUnpairFromBase(const char *reason) {
+  androidConnected = false;
+  isRunningLive = false;
+  androidPaired = false;
+  settingsMonDocId[0] = '\0';
+  settingsUserDocId[0] = '\0';
+  mqttBlockedByBase = true;
+  gotPing = false;
+  pingDeadlineMs = 0;
+  isMqttServiceConnected = false;
+  digitalWrite(LED_MQTT_CONNECTED, LOW);
+  pendingMqttDisconnect = true;
+  wifiCasePtr = 15;
+  pendingApplyUnpair = true;
+  PrintDebug(String("Unpair requested: ") + (reason ? reason : ""),
+             PRINT_GENERAL_DEBUG);
+}
+
+static void applyPendingUnpair() {
+  if (!pendingApplyUnpair) {
+    return;
+  }
+  // Must save WHILE pendingApplyUnpair is still true — saveSettingsToFlash()
+  // otherwise restores monDocId from NVS when RAM is empty, so the unit
+  // stays "paired", never enters CASE_PAIR, and keeps bouncing / beeping.
+  settingsMonDocId[0] = '\0';
+  settingsUserDocId[0] = '\0';
+  androidPaired = false;
+  saveSettingsToFlash();
+  deleteWifiCredFromFlash();
+  pendingMqttDisconnect = true;
+  isWifiConnected = false;
+  isMqttServiceConnected = false;
+  WiFi.disconnect(true);
+  digitalWrite(LED_WIFI_CONNECTED, LOW);
+  digitalWrite(LED_MQTT_CONNECTED, LOW);
+  pendingApplyUnpair = false;
+  notPairedWarnBeeped = false;
+  manualPairMode = false;
+  pairTimeoutArmed = false; // UNPAIR pair mode — no PAIR_TIMEOUT
+  // True before CASE_PAIR runs so MQTT #DISCOVER is not ignored in the gap
+  // while loop() has not entered case 10 yet.
+  isPairing = true;
+  pairHadPriorLink = false;
+  pairBackupMonDocId[0] = '\0';
+  pairBackupUserDocId[0] = '\0';
+  clearWifiCredsOnPairFail = true; // still no creds until Base pushes wificred
+  bt_StartAdvertising(true); // unpaired — advertise for Base / Scan pair
+  // Re-init can race after case 10 already drew — redraw Pairing… in loop()
+  pendingLcdReinit = true;
+  pendingUnpairLcd = true;
+  buzzerOn(2, 80, 60);
+  // Enter pair mode directly (case 10 shows Pairing… + device id)
+  subCasePtr = SUB_CASE_NONE;
+  mainCasePtr = CASE_PAIR;
+}
+
+static void applyPendingPairOk() {
+  if (!pendingApplyPairOk) {
+    return;
+  }
+  pendingApplyPairOk = false;
+  strlcpy(settingsMonDocId, pendingPairMonDocId, sizeof(settingsMonDocId));
+  strlcpy(settingsUserDocId, pendingPairUserDocId, sizeof(settingsUserDocId));
+  if (pendingPairIotType[0]) {
+    strlcpy(settingsIotType, pendingPairIotType, sizeof(settingsIotType));
+  } else if (!settingsIotType[0]) {
+    strlcpy(settingsIotType, IOT_TYPE_WHEEL, sizeof(settingsIotType));
+  }
+  androidPaired = true;
+  isPairing = false;
+  startPairing = false;
+  pairTimeoutArmed = false;
+  mqttBlockedByBase = false;
+  pendingMqttSendSync = true;
+  if (wifiCasePtr == 15 && !ssid.isEmpty() && !password.isEmpty()) {
+    wifiCasePtr = 3;
+  }
+  saveSettingsToFlash();
+  bt_StopAdvertising(); // paired — no advert; keep existing Base link if any
+  pendingLcdReinit = true;
+  pendingPairOkLcd = true;
+  buzzerOn(1, 200, 0);
+  startTimout(DISPLAY_TIMEOUT);
+  mainCasePtr = CASE_DISPLAY_RETURN_HOME;
+  PrintDebug(String("BLE pair:ok applied mon=") + settingsMonDocId +
+                 " user=" + settingsUserDocId,
+             PRINT_GENERAL_DEBUG);
+}
+
 void readSettingsFromFlash() {
   prefs.begin(FLASH_SETTINGS, true); // read-only
 
@@ -3615,6 +4369,10 @@ void readSettingsFromFlash() {
 
   // Already paired if monitor settings were saved previously
   androidPaired = (settingsMonDocId[0] != '\0');
+  if (!androidPaired) {
+    mqttBlockedByBase = true;
+    isMqttServiceConnected = false;
+  }
 
   prefs.end();
 }
@@ -4174,22 +4932,22 @@ void setup() {
   pinMode(LED_BLUETOOTH, OUTPUT);
   pinMode(LED_WIFI_CONNECTED, OUTPUT);
   pinMode(LED_MQTT_CONNECTED, OUTPUT);
-  pinMode(BATTERY_VIN, INPUT_PULLUP);
+  pinMode(BATTERY_VIN, INPUT);
+  pinMode(CHARGE_CURRENT_IN, INPUT);
+  pinMode(CHARGER_DETECT, INPUT);
   pinMode(TAG_READER, INPUT);
-  pinMode(TAG_LED, OUTPUT);
+  pinMode(LED_CHARGE_BUSY, OUTPUT);
+  pinMode(LED_CHARGE_FULL, OUTPUT);
   pinMode(BUZZER, OUTPUT);
   pinMode(SENSOR_WHEEL_1, INPUT);
   pinMode(SENSOR_WHEEL_2, INPUT);
   keypadInit();
 
-  // Until board is fixed
-  pinMode(39, INPUT);
-  pinMode(35, INPUT);
-  pinMode(34, INPUT);
-
+  digitalWrite(LED_CHARGE_BUSY, LOW);
+  digitalWrite(LED_CHARGE_FULL, LOW);
+  
   digitalWrite(BUZZER, LOW);
-  digitalWrite(TAG_LED, HIGH);
-
+  
   // REMOVE
   //deleteWifiCredFromFlash();
   
@@ -4269,6 +5027,41 @@ void loop() {
     }
   }
 
+  // BLE pair/unpair can leave the PCF8574 in a bad state — I2C only from loop()
+  if (pendingLcdReinit) {
+    pendingLcdReinit = false;
+    lcdReinit();
+    if (!batteryPowerSaveActive) {
+      lcd_i2c.backlight();
+      lcdBacklightIsOn = true;
+    }
+  }
+  // Must redraw AFTER reinit: case 10 may have written, then reinit cleared it
+  // while already in case 11 (which does not refresh the LCD).
+  if (pendingUnpairLcd) {
+    pendingUnpairLcd = false;
+    lcdWrite("Pairing...p", myDeviceId.c_str());
+  }
+  if (pendingPairOkLcd) {
+    pendingPairOkLcd = false;
+    lcdWrite("Connected!", "");
+  }
+  if (SHOW_CHARGER_CALIBRATION && pendingChargeCalLcdRefresh) {
+    pendingChargeCalLcdRefresh = false;
+    char calL2[17];
+    chargeCalFormatLine2(calL2, sizeof(calL2));
+    if (lcdLine1[0] != '\0' && lcdShowMeasureCnt) {
+      lcdWrite(lcdLine1, lcdLine2, true);
+    } else if (lcdLine1[0] != '\0') {
+      lcdPrintRow(0, lcdLine1);
+      lcdPrintRow(1, calL2);
+    } else {
+      lcdPrintRow(0, "Batt cal");
+      lcdPrintRow(1, calL2);
+    }
+    lcdHasContent = true;
+  }
+
   // Battery power-save LCD work must run here (same context as other lcdWrite)
   if (pendingBatteryLcdSleep) {
     pendingBatteryLcdSleep = false;
@@ -4327,8 +5120,8 @@ void loop() {
   }
 
   // Soft battery alarm — show message, then return to previous screen
-  if (pendingBatteryAlarm && mainCasePtr != CASE_BATTERY_ALARM &&
-      mainCasePtr != CASE_BATTERY_LOW) {
+  if (pendingBatteryAlarm && !isChargerPlugged() &&
+      mainCasePtr != CASE_BATTERY_ALARM && mainCasePtr != CASE_BATTERY_LOW) {
     pendingBatteryAlarm = false;
     if (batteryLowAlarmRepeatCount < BAT_LOW_ALARM_REPEAT) {
       batteryLowAlarmRepeatCount++;
@@ -4351,8 +5144,9 @@ void loop() {
   }
 
   // While still below BAT_LOW_ALARM: repeat beep + LCD until BAT_LOW_ALARM_REPEAT
-  if (batteryAlarmLatched && !batteryLow && !batteryPowerSaveActive &&
-      batteryLevel < BAT_LOW_ALARM && mainCasePtr != CASE_BATTERY_ALARM &&
+  if (batteryAlarmLatched && !isChargerPlugged() && !batteryLow &&
+      !batteryPowerSaveActive && batteryLevel < BAT_LOW_ALARM &&
+      mainCasePtr != CASE_BATTERY_ALARM &&
       !pendingBatteryAlarm && batteryAlarmNextBeepMs != 0 &&
       batteryLowAlarmRepeatCount < BAT_LOW_ALARM_REPEAT &&
       (long)(millis() - batteryAlarmNextBeepMs) >= 0) {
@@ -4403,7 +5197,8 @@ void loop() {
   // Ready
   case 2: {
     if (!isUnitPaired()) {
-      lcdWrite("Not Paired", "STOP x5 pair", true);
+      lcdWrite("Pairing...", myDeviceId.c_str(), true);
+      startPairing = true;
       if (!notPairedWarnBeeped) {
         notPairedWarnBeeped = true;
         buzzerOn(2, 150, 100);
@@ -4446,6 +5241,14 @@ void loop() {
   // Home (Idle) ----------------------------------------------
   case 3: {
    
+    // Factory Reset
+    if (startFactoryReset) {
+      startFactoryReset = false;
+      mainCasePtr = CASE_FACTORY_RESET;
+      subCasePtr = SUB_CASE_NONE;
+      break;
+    }
+
     // Battery Low
     if(batteryLow){
       applyBatteryPowerSave();
@@ -4459,50 +5262,30 @@ void loop() {
       break;
     }
 
-    // Not paired — only pairing / factory reset until base links this unit
+    // Not paired — auto Pairing… for app Scan (MQTT stays blocked until
+    // pair:ok or a fresh BLE wificred from Base).
     if (!isUnitPaired()) {
-      if (startPairing) {
-        startPairing = false;
-        androidPaired = false;
-        mainCasePtr = CASE_PAIR;
-        break;
-      }
       if (startFactoryReset) {
         startFactoryReset = false;
         mainCasePtr = CASE_FACTORY_RESET;
         subCasePtr = SUB_CASE_NONE;
         break;
       }
-      // Android BLE tag enroll still allowed while unpaired
-      if (tagPresented && btTagListenActive) {
-        tagPresented = false;
-        mainCasePtr = CASE_TAG_PRESENTED;
-        break;
-      }
-      startKeyPressed = false;
-      stopKeyPressed = false;
-      openKeyPressed = false;
-      closeKeyPressed = false;
-      enterKeyPressed = false;
-      calibrationMode = false;
-      tagPresented = false;
-      androidConnected = false;
-      if (newBatReadingAvailable) {
-        newBatReadingAvailable = false;
-        lcdRefresh();
-      }
+      startPairing = false;
+      androidPaired = false;
+      mainCasePtr = CASE_PAIR;
       break;
     }
 
     // Paired but no tags yet — warn on home; allow tag reads so tags can be
     // reported to the base (#TAG_DATA) and synced back as operators.
     if (!hasOperatorTags()) {
-      if (startPairing) {
-        startPairing = false;
-        androidPaired = false;
-        mainCasePtr = CASE_PAIR;
-        break;
-      }
+      // if (startPairing) {
+      //   startPairing = false;
+      //   androidPaired = false;
+      //   mainCasePtr = CASE_PAIR;
+      //   break;
+      // }
       if (startFactoryReset) {
         startFactoryReset = false;
         mainCasePtr = CASE_FACTORY_RESET;
@@ -4582,14 +5365,7 @@ void loop() {
       lcdRefresh();
     }
     
-    // Factory Reset
-    if (startFactoryReset) {
-      startFactoryReset = false;
-      mainCasePtr = CASE_FACTORY_RESET;
-      subCasePtr = SUB_CASE_NONE;
-      break;
-    }
-
+    
     // Calibration Mode
     if (calibrationMode) {
       calibrationMode = false;
@@ -4704,64 +5480,115 @@ void loop() {
   //   2 = wait MQTT / base ping
   //   3 = wait #FOUND_MONITOR
   case 10: {
-    lcdWrite("Pairing...", "");
+    // App already finished pair over BLE (pair:ok) — do not wipe monDocId.
+    if ((settingsMonDocId[0] != '\0' && androidPaired) || pendingApplyPairOk) {
+      isPairing = false;
+      startPairing = false;
+      pairTimeoutArmed = false;
+      lcdWrite("Connected!", "");
+      startTimout(DISPLAY_TIMEOUT);
+      mainCasePtr = CASE_DISPLAY_RETURN_HOME;
+      break;
+    }
+
     isPairing = true;
     androidPaired = false;
     btWifiOkNotified = false;
-    mqttBlockedByBase = false; // pairing may resume MQTT to this base
-    // Leave SHOESH hold state immediately so WiFi/MQTT can recover.
-    if (wifiCasePtr == 15) {
-      wifiCasePtr = ssid.isEmpty() || password.isEmpty() ? 1 : 3;
-    }
     isMqttServiceConnected = false;
-    // Wait for fresh BT creds first; fallback uses flash if base never pushes.
-    gotWifiCredentials = false;
     pairBtCredsWaitStartMs = millis();
     // Remember prior pair link — restore on cancel/timeout so "Not Paired"
     // is not shown after a cancelled re-pair attempt.
     pairHadPriorLink = (settingsMonDocId[0] != '\0');
     strlcpy(pairBackupMonDocId, settingsMonDocId, sizeof(pairBackupMonDocId));
     strlcpy(pairBackupUserDocId, settingsUserDocId, sizeof(pairBackupUserDocId));
-    // Clear so a successful re-pair cannot keep a stale monDocId
-    settingsMonDocId[0] = '\0';
-    settingsUserDocId[0] = '\0';
+    // Keep monDocId in RAM/flash during Pairing… Auto pair:ok must survive
+    // a power cycle. Stale ids are overwritten by pair:ok / #FOUND_MONITOR.
     // Only wipe WiFi on fail if this was a first pair (no stored creds yet)
     clearWifiCredsOnPairFail = ssid.isEmpty() || password.isEmpty();
     btnPairPressed = false;
     stopKeyPressed = false;
     backKeyPressed = false;
     digitalWrite(LED_MQTT_CONNECTED, LOW);
-    startTimout(PAIR_TIMEOUT);
+
+    // Timeout only for manual STOP×5 pair — UNPAIR / auto stay until app links
+    if (pairTimeoutArmed) {
+      startTimout(PAIR_TIMEOUT);
+    } else {
+      timerAlarmDisable(timer);
+      timeoutFlag = false;
+    }
 
     // Ensure BLE is advertising so base can push credentials
     bt_StartAdvertising();
-    // Base only sends wificred on a PAIRING *notify*. If the char was already
-    // PAIRING (stuck prior attempt) some stacks suppress a duplicate notify —
-    // force IDLE → PAIRING so the base always sees the edge.
     bt_NotifyStatus(CMD_BT_IDLE);
     delay(50);
     bt_NotifyStatus(CMD_BT_PAIRING);
     lastPairingNotifyMs = millis();
 
-    // Pause MQTT while waiting; WiFi may stay up until new creds arrive
-    pendingMqttDisconnect = true;
-
-    subCasePtr = 0;
-    lcdWrite("Pairing...", "BT Creds...");
+    // Have WiFi/MQTT creds (red LED path): join MQTT so classic app PAIR
+    // #DISCOVER reaches us. No creds yet: wait for BLE wificred.
+    const bool haveStoredCreds =
+        !ssid.isEmpty() && !password.isEmpty() && serverIP[0] != '\0';
+    if (haveStoredCreds) {
+      mqttBlockedByBase = false;
+      gotWifiCredentials = true;
+      pendingMqttDisconnect = false;
+      if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == ssid) {
+        wifiCasePtr = 5;
+        subCasePtr = 2;
+        lcdWrite("Pairing...", "MQTT...");
+      } else {
+        wifiCasePtr = 3;
+        subCasePtr = 1;
+        lcdWrite("Pairing...", "WiFi...");
+      }
+    } else {
+      gotWifiCredentials = false;
+      pendingMqttDisconnect = true;
+      subCasePtr = 0;
+      lcdWrite("Pairing...", myDeviceId.c_str());
+    }
 
     mainCasePtr++;
   } break;
 
   // (Pairing) Wait for credentials / WiFi / MQTT / base discover
   case 11: {
-    // Cancel
-    if (btnPairPressed || stopKeyPressed || backKeyPressed) {
+    // BLE pair:ok from the app — leave pairing even with no WiFi / MQTT..3
+    
+    if (androidPaired && (settingsMonDocId[0] != '\0')) {
+      isPairing = false;
+      startPairing = false;
+      pairTimeoutArmed = false;
+      timerAlarmDisable(timer);
+      lcdWrite("Connected!", "");
+      startTimout(DISPLAY_TIMEOUT);
+      mainCasePtr = CASE_DISPLAY_RETURN_HOME;
+      break;
+    }
+
+    // Factory Reset (BACK×5 while Pairing…)
+    if (startFactoryReset) {
+      startFactoryReset = false;
+      isPairing = false;
+      pairTimeoutArmed = false;
+      timerAlarmDisable(timer);
+      bt_NotifyStatus(CMD_BT_IDLE);
+      mainCasePtr = CASE_FACTORY_RESET;
+      subCasePtr = SUB_CASE_NONE;
+      break;
+    }
+
+    // Cancel with STOP (BACK is reserved for factory-reset press count)
+    if (btnPairPressed || stopKeyPressed) {
       btnPairPressed = false;
       stopKeyPressed = false;
       backKeyPressed = false;
       timerAlarmDisable(timer);
       isPairing = false;
+      pairTimeoutArmed = false;
       bt_NotifyStatus(CMD_BT_IDLE);
+      
       if (clearWifiCredsOnPairFail) {
         deleteWifiCredFromFlash();
       }
@@ -4773,21 +5600,34 @@ void loop() {
         if (isMqttServiceConnected) {
           digitalWrite(LED_MQTT_CONNECTED, HIGH);
         }
+        PrintDebug("User Cancelled Pairing", PRINT_GENERAL_DEBUG);
+        lcdWrite("Cancelled", "");
+        startTimout(DISPLAY_TIMEOUT);
+        mainCasePtr = CASE_DISPLAY_RETURN_HOME;
+      } else if (settingsMonDocId[0] != '\0') {
+        androidPaired = true;
+        lcdWrite("Connected!", "");
+        startTimout(DISPLAY_TIMEOUT);
+        mainCasePtr = CASE_DISPLAY_RETURN_HOME;
       } else {
         androidPaired = false;
+        startPairing = true;
+        PrintDebug("Pairing cancel — resume Scan advertise", PRINT_GENERAL_DEBUG);
+        lcdWrite("Pairing...", myDeviceId.c_str());
+        startTimout(DISPLAY_TIMEOUT);
+        mainCasePtr = CASE_DISPLAY_RETURN_HOME;
       }
-      
-      PrintDebug("User Cancelled Pairing", PRINT_GENERAL_DEBUG);
-      lcdWrite("Cancelled", "");
-      startTimout(DISPLAY_TIMEOUT);
-      mainCasePtr = CASE_DISPLAY_RETURN_HOME;
       break;
     }
 
-    // Timeout
+    // Timeout — only when STOP×5 armed pairTimeoutArmed
     if (timeoutFlag) {
       timeoutFlag = false;
+      if (!pairTimeoutArmed) {
+        break; // UNPAIR / auto Pairing… — ignore shared timer
+      }
       isPairing = false;
+      pairTimeoutArmed = false;
       bt_NotifyStatus(CMD_BT_IDLE);
       if (clearWifiCredsOnPairFail) {
         deleteWifiCredFromFlash();
@@ -4799,14 +5639,22 @@ void loop() {
         if (isMqttServiceConnected) {
           digitalWrite(LED_MQTT_CONNECTED, HIGH);
         }
+        lcdWrite("Timeout", "");
+        startTimout(DISPLAY_TIMEOUT);
+        buzzerOn(1, 2000, 0);
+        mainCasePtr = CASE_DISPLAY_RETURN_HOME;
+      } else if (settingsMonDocId[0] != '\0') {
+        androidPaired = true;
+        lcdWrite("Connected!", "");
+        startTimout(DISPLAY_TIMEOUT);
+        mainCasePtr = CASE_DISPLAY_RETURN_HOME;
       } else {
         androidPaired = false;
+        PrintDebug("Pairing timeout — left manual pair mode", PRINT_GENERAL_DEBUG);
+        lcdWrite("Pairing...h", myDeviceId.c_str());
+        startTimout(DISPLAY_TIMEOUT);
+        mainCasePtr = CASE_DISPLAY_RETURN_HOME;
       }
-
-      lcdWrite("Timeout", "");
-      startTimout(DISPLAY_TIMEOUT);
-      buzzerOn(1, 2000, 0);
-      mainCasePtr = CASE_DISPLAY_RETURN_HOME;
       break;
     }
 
@@ -4824,15 +5672,17 @@ void loop() {
         }
       }
 
-      const bool haveStoredCreds = !ssid.isEmpty() && !password.isEmpty();
-      // Base often skips wificred when nothing changed — don't stay stuck.
+      const bool haveStoredCreds =
+          !ssid.isEmpty() && !password.isEmpty() && serverIP[0] != '\0';
+      // Pairing with flash creds: use them so #DISCOVER can arrive on MQTT.
       unsigned long fallbackMs = PAIR_BT_CREDS_FALLBACK_MS;
       if (haveStoredCreds && WiFi.status() == WL_CONNECTED &&
           WiFi.SSID() == ssid) {
         fallbackMs = PAIR_BT_CREDS_FALLBACK_FAST_MS;
       }
+      const bool allowStoredMqtt = isPairing && haveStoredCreds;
       const bool useStoredCreds =
-          haveStoredCreds && !gotWifiCredentials &&
+          allowStoredMqtt && !gotWifiCredentials &&
           (long)(millis() - pairBtCredsWaitStartMs) >= (long)fallbackMs;
 
       if (useStoredCreds) {
@@ -4846,7 +5696,9 @@ void loop() {
                        ? "Pairing: got BT credentials"
                        : "Pairing: continuing with stored credentials",
                    PRINT_WIFI_DEBUG);
-        startTimout(PAIR_TIMEOUT);
+        if (pairTimeoutArmed) {
+          startTimout(PAIR_TIMEOUT);
+        }
 
         bool onCorrectWifi =
             (WiFi.status() == WL_CONNECTED && WiFi.SSID() == ssid);
@@ -4893,18 +5745,32 @@ void loop() {
         gotPing = false;
         isMqttServiceConnected = false;
         if (wifiCasePtr == 15) {
-          mqttBlockedByBase = false;
+          if (!ssid.isEmpty() && !password.isEmpty() && serverIP[0] != '\0') {
+            mqttBlockedByBase = false;
+            gotWifiCredentials = true;
+            wifiCasePtr = 5;
+          } else {
+            break;
+          }
+        } else {
+          wifiCasePtr = 5;
         }
-        wifiCasePtr = 5;
       }
 
       if (isMqttServiceConnected) {
         buzzerOn(1, 500, 0);
         subCasePtr = 3;
-        lcdWrite("Click PAIR", "in App...");
-        
-        // Fresh window for discover / FOUND_MONITOR
-        startTimout(PAIR_TIMEOUT);
+        if(manualPairMode) {
+          lcdWrite("Pairing...", "Pair in App");
+        } else {
+          lcdWrite("Pairing...", myDeviceId.c_str());
+        }
+        manualPairMode = false;
+
+        // Fresh window for discover / FOUND_MONITOR (manual STOP×5 only)
+        if (pairTimeoutArmed) {
+          startTimout(PAIR_TIMEOUT);
+        }
       }
       break;
     }
@@ -4913,6 +5779,7 @@ void loop() {
     if (subCasePtr == 3) {
       if (androidPaired) {
         isPairing = false;
+        pairTimeoutArmed = false;
         saveSettingsToFlash();
         timerAlarmDisable(timer);
         //bt_NotifyStatus(CMD_BT_IDLE);
@@ -4930,7 +5797,8 @@ void loop() {
 
         PrintDebug("Monitor Found", PRINT_GENERAL_DEBUG);
         lcdWrite("Connected!", "");
-        buzzerOn(4, 100, 50);
+        bt_StopAdvertising();
+        buzzerOn(1, 200, 0);
         startTimout(DISPLAY_TIMEOUT);
         mainCasePtr = CASE_DISPLAY_RETURN_HOME;
       }
@@ -5752,7 +6620,7 @@ case 35:{
   } break;
 
   // Factory Reset -----------------------------------
-  // Trigger: BACK x 5 on home (within 5 seconds) → enter PIN 1852
+  // Trigger: BACK x 5 on home or pair mode (within 5 seconds) → PIN 1852
   case 80: {
     factoryResetPinIndex = 0;
     factoryResetPin[0] = '\0';
@@ -5819,10 +6687,14 @@ case 35:{
     }
   } break;
 
+  // Low Battery Alarm -----------------------------------
   // Soft battery alarm — temporary overlay, then resume prior case
   case CASE_BATTERY_ALARM: {
-    if (batteryAlarmDeadlineMs != 0 &&
-        (long)(millis() - batteryAlarmDeadlineMs) >= 0) {
+    const bool leaveAlarm =
+        isChargerPlugged() ||
+        (batteryAlarmDeadlineMs != 0 &&
+         (long)(millis() - batteryAlarmDeadlineMs) >= 0);
+    if (leaveAlarm) {
       batteryAlarmDeadlineMs = 0;
       if (lcdShowMeasureCntBeforeAlarm) {
         lcdWrite(lcdLine1BeforeAlarm, lcdLine2BeforeAlarm, true);
