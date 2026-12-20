@@ -20,6 +20,8 @@
 #include <string>
 #include <vector>
 #include <driver/gpio.h>
+#include "lora_pins.h"
+#include "lora_radio.h" // KEYPAD_ENABLED / LORA_ENABLED from lora_pins.h
 
 #ifndef FW_VERSION
 #define FW_VERSION "V1.1.dev"
@@ -470,11 +472,13 @@ uint8_t factoryResetPinIndex = 0;
 TaskHandle_t GeneralTaskHandle = NULL;
 TaskHandle_t ConnectWiFiTaskHandle = NULL;
 TaskHandle_t IotTaskHandle = NULL;
+TaskHandle_t LoRaTaskHandle = NULL;
 // ESP32 Arduino: stack sizes are bytes. Leave headroom — HWM "free" should stay
 // well above ~512 or the next String/JSON/I2C spike can overflow.
 #define STACK_GENERAL_TASK 5120  // keypad + OneWire + String (was 3000 — tight)
 #define STACK_WIFI_TASK    12288 // MQTT RX + StaticJsonDoc + mqttTX[512]
 #define STACK_IOT_TASK     4096  // lean wheel FSM only
+#define STACK_LORA_TASK    4096
 #define STACK_HWM_WARN_BYTES 512
 
 static void reportTaskStacks(const char *when) {
@@ -1372,6 +1376,7 @@ void GeneralTask(void *parameter) {
       }
     }
 
+#if KEYPAD_ENABLED
     // Keypad
     if (getKeypad(key, sizeof(key))) {
 
@@ -1480,6 +1485,7 @@ void GeneralTask(void *parameter) {
       else
         newNumKeyPressed = true;
     }
+#endif // KEYPAD_ENABLED
 
     // Tag Reader
     if (tagReadDelay++ >= 250) {
@@ -2746,6 +2752,7 @@ void clearBatteryPowerSave() {
   // Resume network stack
   wifiCasePtr = 0;
 }
+#if KEYPAD_ENABLED
 void keypadInit() {
   // Let strapping pins (GPIO 0, 2, 5) settle after boot — required on DevKitC.
   delay(100);
@@ -2847,6 +2854,16 @@ bool getKeypad(char *out, size_t outSize) {
   }
   return false;
 }
+#else
+void keypadInit() {}
+
+bool getKeypad(char *out, size_t outSize) {
+  (void)out;
+  (void)outSize;
+  return false;
+}
+#endif
+
 void uuid4_hex(char out[33]) {
   uint8_t bytes[16];
   esp_fill_random(bytes, sizeof(bytes));
@@ -4941,7 +4958,9 @@ void setup() {
   pinMode(BUZZER, OUTPUT);
   pinMode(SENSOR_WHEEL_1, INPUT);
   pinMode(SENSOR_WHEEL_2, INPUT);
+#if KEYPAD_ENABLED
   keypadInit();
+#endif
 
   digitalWrite(LED_CHARGE_BUSY, LOW);
   digitalWrite(LED_CHARGE_FULL, LOW);
@@ -4994,6 +5013,16 @@ void setup() {
     &IotTaskHandle, // Task handle
     1               // Core 1
   );
+
+#if LORA_ENABLED
+  if (loraRadioInit()) {
+    PrintDebug(String("LoRa OK ") + LORA_FREQ_MHZ + " MHz SPI", PRINT_GENERAL_DEBUG);
+    xTaskCreatePinnedToCore(loraRadioTask, "LoRaTask", STACK_LORA_TASK, NULL, 1,
+                            &LoRaTaskHandle, 0);
+  } else {
+    PrintDebug("LoRa init failed (SPI/pins/freq?)", PRINT_ERRORS);
+  }
+#endif
 
   // vTaskResume(GeneralTaskHandle);
   // vTaskResume(IotTaskHandle);
