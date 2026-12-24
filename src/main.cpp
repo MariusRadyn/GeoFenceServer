@@ -4940,7 +4940,11 @@ void resetIotData() {
 
 void setup() {
   setCpuFrequencyMhz(240);
-  
+
+#if LORA_ENABLED
+  loraGpioEarlyInit();
+#endif
+
   Serial.begin(9600);
   Wire.begin(SDA_PIN, SCL_PIN);
   Wire.setClock(100000);
